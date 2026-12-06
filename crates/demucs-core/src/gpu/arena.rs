@@ -103,7 +103,9 @@ impl DevTensor {
                 "slice at element {offset_elements} of a tensor at byte {} lands on byte \
                  {offset}, which is not a multiple of the {BINDING_OFFSET_ALIGNMENT}-byte \
                  binding offset alignment (shape {shape:?} of parent {:?} with {} elements)",
-                self.offset, self.shape, self.len()
+                self.offset,
+                self.shape,
+                self.len()
             )));
         }
         Ok(Self {
@@ -122,9 +124,7 @@ impl DevTensor {
     /// second write would overwrite the first one's data. Marked slots are
     /// therefore dropped rather than recycled.
     pub fn mark_host_written(&self) {
-        self.buffer
-            .host_written
-            .store(true, Ordering::Release);
+        self.buffer.host_written.store(true, Ordering::Release);
     }
 }
 
@@ -357,8 +357,7 @@ impl Pool {
             match smallest {
                 Some((class, index, buffer_size)) if buffer_size < needed => {
                     drop(free[class].remove(index));
-                    self.pooled_bytes
-                        .set(self.pooled_bytes.get() - buffer_size);
+                    self.pooled_bytes.set(self.pooled_bytes.get() - buffer_size);
                 }
                 _ => return,
             }
@@ -406,7 +405,9 @@ pub struct Arena {
 /// `[mem]` lines on stderr: how much a chunk really needs, which buffers the
 /// pool served, and where the driver said no.
 fn mem_trace() -> bool {
-    std::env::var("DEMUCS_MEM").map(|v| !v.is_empty()).unwrap_or(false)
+    std::env::var("DEMUCS_MEM")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false)
 }
 
 /// `Limits::default()` asks for this `min_storage_buffer_offset_alignment`, which
@@ -565,7 +566,13 @@ impl Arena {
     }
 
     /// Uploads host data into a fresh allocation.
-    pub fn upload(&mut self, gpu: &Gpu, shape: &[usize], data: &[f32], label: &str) -> Result<DevTensor> {
+    pub fn upload(
+        &mut self,
+        gpu: &Gpu,
+        shape: &[usize],
+        data: &[f32],
+        label: &str,
+    ) -> Result<DevTensor> {
         self.upload_bytes(gpu, shape, bytemuck::cast_slice(data), label)
     }
 
@@ -730,7 +737,10 @@ impl Timing {
         rx.recv()
             .map_err(|_| Error::Gpu("map callback dropped".into()))?
             .map_err(|e| Error::Gpu(format!("map dispatch timings: {e}")))?;
-        let data: Vec<u8> = slice.get_mapped_range().map_err(|e| Error::Gpu(format!("mapped range: {e}")))?.to_vec();
+        let data: Vec<u8> = slice
+            .get_mapped_range()
+            .map_err(|e| Error::Gpu(format!("mapped range: {e}")))?
+            .to_vec();
         self.readback.unmap();
         let ticks: &[u64] = bytemuck::cast_slice(&data);
         // Device-dependent; on Vulkan this is typically 1 ns per tick.
@@ -890,7 +900,10 @@ impl Recorder {
             Some(begin)
         });
         let timestamp_writes = begin.map(|index| {
-            let timing = self.timing.as_ref().expect("claimed a slot, so timing exists");
+            let timing = self
+                .timing
+                .as_ref()
+                .expect("claimed a slot, so timing exists");
             wgpu::ComputePassTimestampWrites {
                 query_set: &timing.query_set,
                 beginning_of_pass_write_index: Some(index),
@@ -898,10 +911,12 @@ impl Recorder {
             }
         });
         let recorded = std::time::Instant::now();
-        let mut pass = self.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes,
-        });
+        let mut pass = self
+            .encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes,
+            });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.dispatch_workgroups(grid.0.max(1), grid.1.max(1), grid.2.max(1));
@@ -940,7 +955,9 @@ impl Recorder {
         HOST_TIMING_OPS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         gpu.reset_uniforms();
         if let Some(error) = validation {
-            return Err(Error::Gpu(format!("compute pass failed validation: {error}")));
+            return Err(Error::Gpu(format!(
+                "compute pass failed validation: {error}"
+            )));
         }
         poll
     }
@@ -968,7 +985,9 @@ impl Recorder {
         let validation = pollster::block_on(guard.pop());
         gpu.reset_uniforms();
         if let Some(error) = validation {
-            return Err(Error::Gpu(format!("compute pass failed validation: {error}")));
+            return Err(Error::Gpu(format!(
+                "compute pass failed validation: {error}"
+            )));
         }
         poll?;
         if used > 0 {
@@ -1011,10 +1030,7 @@ impl Recorder {
     /// reports it after its wait — [`PendingTimings::report`] — because that is
     /// the first moment the timestamps are safe to map, and waiting here for
     /// them would defeat the point of submitting without a flush.
-    pub fn submit_indexed(
-        mut self,
-        gpu: &Gpu,
-    ) -> (wgpu::SubmissionIndex, Option<PendingTimings>) {
+    pub fn submit_indexed(mut self, gpu: &Gpu) -> (wgpu::SubmissionIndex, Option<PendingTimings>) {
         let dispatches = self.dispatches;
         let mut pending = None;
         if let Some(timing) = self.timing.take() {
@@ -1079,7 +1095,8 @@ pub static HOST_TIMING_OPS: [std::sync::atomic::AtomicU64; 5] = [
 ];
 
 /// Names in the same order as the [`HOST_TIMING_NS`] slots.
-pub const HOST_TIMING_LABELS: [&str; 5] = ["bind_group", "dispatch", "submit", "stage_write", "alloc"];
+pub const HOST_TIMING_LABELS: [&str; 5] =
+    ["bind_group", "dispatch", "submit", "stage_write", "alloc"];
 
 /// Resets and returns the host-side counters: `(labels, ms, ops)` per slot.
 pub fn host_timing_take() -> ([&'static str; 5], [f64; 5], [u64; 5]) {
@@ -1103,7 +1120,10 @@ pub fn host_timing_add(slot: &str, elapsed: std::time::Duration) {
     if index == usize::MAX {
         return;
     }
-    HOST_TIMING_NS[index].fetch_add(elapsed.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    HOST_TIMING_NS[index].fetch_add(
+        elapsed.as_nanos() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     HOST_TIMING_OPS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -1271,7 +1291,8 @@ mod tests {
         drop(small);
         let big = arena.tensor(&gpu, &[2 << 20], "big").unwrap();
         assert_eq!(
-            arena.pool.reused.get(), 0,
+            arena.pool.reused.get(),
+            0,
             "the small buffer must not serve the big request"
         );
         assert_eq!(arena.pool.created.get(), 2);
@@ -1335,16 +1356,17 @@ mod tests {
     fn dummy_buffer() -> wgpu::Buffer {
         // `DevTensor` is only a description; these tests never touch the device.
         // A real buffer is needed to construct one, so build a 1-byte one.
-        let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
-            .into_iter()
-            .next()
-            .expect("test machine has an adapter");
-        let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("tensor-test"),
-            ..Default::default()
-        }))
-        .expect("device");
+        // `_probe` stays alive across `request_device`: the device shares the
+        // instance's `wgpu_core::Global`, and the adapter needs the instance it
+        // was enumerated from.
+        let (_probe, adapter) =
+            crate::gpu::probe_best_adapter().expect("test machine has an adapter");
+        let (device, _queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("tensor-test"),
+                ..Default::default()
+            }))
+            .expect("device");
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("dummy"),
             size: 4096,

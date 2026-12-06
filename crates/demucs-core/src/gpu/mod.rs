@@ -80,13 +80,6 @@ impl DeviceSelector {
         }
         Ok(DeviceSelector::Name(spec.to_string()))
     }
-
-    fn backends(&self) -> wgpu::Backends {
-        match self {
-            DeviceSelector::Runtime { api, .. } => wgpu::Backends::from(*api),
-            _ => wgpu::Backends::all(),
-        }
-    }
 }
 
 /// Discrete, then integrated, then virtual. A CPU adapter is not a GPU.
@@ -113,6 +106,148 @@ fn rank(info: &wgpu::AdapterInfo) -> (u8, u8) {
         _ => 3,
     };
     (class, api)
+}
+
+/// The native compute backends of this OS, best first.
+///
+/// `Gl` is deliberately absent. On Windows the GL backend is WGL: creating its
+/// `Instance` starts a hidden-window helper thread and loads `opengl32.dll` plus
+/// the vendor's *OpenGL* ICD (Intel's `igxelpgicd64.dll`, for example) even when
+/// nothing ever drives it. An unused GL instance outlives the probe - the
+/// `Device` keeps the whole `wgpu_core::Global` alive, and with it every
+/// backend that was initialized - and that OpenGL ICD then faults while
+/// unloading itself inside `LdrShutdownProcess`. GL is still offered, one tier
+/// down.
+pub fn primary_backends() -> &'static [wgpu::Backend] {
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        // Metal is the OS compute API there; Vulkan needs a portability layer.
+        &[wgpu::Backend::Metal, wgpu::Backend::Vulkan]
+    } else {
+        &[wgpu::Backend::Vulkan, wgpu::Backend::Metal]
+    }
+}
+
+/// The Direct3D 12 tier: a fallback when no native backend exposed a real GPU,
+/// but ahead of GL because it is a compute API with real validation. `wgpu`'s
+/// default `dx12` feature is what makes it probeable at all.
+pub fn compat_backends() -> &'static [wgpu::Backend] {
+    if cfg!(target_os = "windows") {
+        &[wgpu::Backend::Dx12]
+    } else {
+        &[]
+    }
+}
+
+/// The last-resort backend tier, probed only when every tier above found nothing.
+pub fn fallback_backends() -> &'static [wgpu::Backend] {
+    &[wgpu::Backend::Gl]
+}
+
+/// One probing tier: the backends to try, in this order, each in its own
+/// single-backend `wgpu::Instance`. A tier is only reached when every tier above
+/// it exposed no real GPU.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BackendTier {
+    pub backends: Vec<wgpu::Backend>,
+}
+
+/// Which backends to initialize for `selector`, best tier first.
+///
+/// An explicit runtime (`vulkan`, `metal`, `dx12`, `gl`) pins the plan to that
+/// one backend and nothing else is ever initialized. Everything else (`None`
+/// from [`Gpu::list_adapters`], `Auto`, a name substring) is unpinned: the OS's
+/// native compute backends first, then `Dx12` on Windows, and `Gl` only if no
+/// real GPU was exposed at all. Pure, so the tiering is testable without a GPU.
+pub fn backend_plan(selector: Option<&DeviceSelector>) -> Vec<BackendTier> {
+    match selector {
+        Some(DeviceSelector::Runtime { api, .. }) => vec![BackendTier {
+            backends: vec![*api],
+        }],
+        _ => [primary_backends(), compat_backends(), fallback_backends()]
+            .into_iter()
+            .filter(|backends| !backends.is_empty())
+            .map(|backends| BackendTier {
+                backends: backends.to_vec(),
+            })
+            .collect(),
+    }
+}
+
+/// Human-readable plan, e.g. `vulkan/metal, then dx12, then gl`.
+fn plan_label(plan: &[BackendTier]) -> String {
+    plan.iter()
+        .map(|tier| {
+            tier.backends
+                .iter()
+                .map(|backend| format!("{backend:?}").to_lowercase())
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect::<Vec<_>>()
+        .join(", then ")
+}
+
+/// Enumerate one backend's adapters, in an `Instance` that initializes that
+/// backend and no other.
+///
+/// The instance is returned with its adapters because it has to outlive them
+/// (`Adapter` needs the driver context it was enumerated from). Handing it back
+/// instead of keeping it in a long-lived struct is what lets a losing backend be
+/// torn down before the next one is initialized.
+fn probe_backend(backend: wgpu::Backend) -> (wgpu::Instance, Vec<wgpu::Adapter>) {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::from(backend);
+    let backends = desc.backends;
+    let instance = wgpu::Instance::new(desc);
+    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    (instance, adapters)
+}
+
+/// Walk the plan and return the first backend that exposes a real GPU.
+///
+/// A backend that exposes only CPU adapters is remembered and stepped over: a
+/// real GPU further down the plan wins over it, which is the ordering `Auto` has
+/// always used. Such a backend's instance has to be kept - its adapters cannot
+/// outlive it - so it is moved into `cpu_only` rather than dropped with the
+/// empty ones. Empty instances are dropped inside the loop, which is what keeps
+/// an unpinned run from leaving every losing backend initialized for the life of
+/// the device.
+///
+/// `None` means every backend in the plan enumerated zero adapters.
+fn probe_plan(plan: &[BackendTier]) -> Option<(wgpu::Instance, Vec<wgpu::Adapter>)> {
+    let mut cpu_only = None;
+    for tier in plan {
+        for &backend in &tier.backends {
+            let (instance, adapters) = probe_backend(backend);
+            if adapters
+                .iter()
+                .any(|adapter| is_real_gpu(&adapter.get_info()))
+            {
+                return Some((instance, adapters));
+            }
+            if !adapters.is_empty() && cpu_only.is_none() {
+                cpu_only = Some((instance, adapters));
+            }
+        }
+    }
+    cpu_only
+}
+
+/// The best adapter this machine exposes, with the `Instance` it came from.
+///
+/// For callers that only need a device to build a buffer or a real
+/// `AdapterInfo` - the test helpers - and not a full [`Gpu`], hence the
+/// `cfg(test)`. Probed exactly like [`Gpu::with_selector_async`] opens one:
+/// native compute backends first, `Dx12` on Windows, `Gl` only if those expose no
+/// real GPU. The instance comes back because the adapter cannot outlive it; drop
+/// the pair together.
+#[cfg(test)]
+pub(crate) fn probe_best_adapter() -> Option<(wgpu::Instance, wgpu::Adapter)> {
+    let (probe, adapters) = probe_plan(&backend_plan(None))?;
+    adapters
+        .into_iter()
+        .min_by_key(|adapter| rank(&adapter.get_info()))
+        .map(|adapter| (probe, adapter))
 }
 
 /// Facts about the chosen adapter that decide which kernels may run.
@@ -183,23 +318,27 @@ impl Gpu {
         Self::with_selector(DeviceSelector::Auto)
     }
 
-    /// Every adapter wgpu can see, grouped by runtime and ranked within it, so a
-    /// caller can show what `--device` accepts. The index is the one
-    /// `DeviceSelector::Runtime` addresses (`vulkan:1` picks the second Vulkan
-    /// adapter); the first entry of each runtime is also what a bare `vulkan`
-    /// picks.
+    /// Every adapter of the best backend this machine exposes, grouped by
+    /// runtime and ranked within it, so a caller can show what `--device`
+    /// accepts. The index is the one `DeviceSelector::Runtime` addresses
+    /// (`vulkan:1` picks the second Vulkan adapter); the first entry of each
+    /// runtime is also what a bare `vulkan` picks.
+    ///
+    /// Probed the way a device is opened: native compute backends first, `Dx12`
+    /// on Windows, `Gl` only when nothing native exposed a real GPU. A backend
+    /// the plan never reached is not listed, which is the point - initializing
+    /// it would load its driver for a listing that never uses it.
     pub fn list_adapters() -> Vec<AdapterEntry> {
-        let instance = wgpu::Instance::default();
-        let all: Vec<wgpu::AdapterInfo> = pollster::block_on(
-            instance.enumerate_adapters(wgpu::Backends::all()),
-        )
-        .into_iter()
-        .map(|adapter| adapter.get_info())
-        .collect();
-        let mut ranked: Vec<((u8, u8), wgpu::AdapterInfo)> = all
+        let plan = backend_plan(None);
+        let Some((_probe, adapters)) = probe_plan(&plan) else {
+            return Vec::new();
+        };
+        let all: Vec<wgpu::AdapterInfo> = adapters
             .into_iter()
-            .map(|info| (rank(&info), info))
+            .map(|adapter| adapter.get_info())
             .collect();
+        let mut ranked: Vec<((u8, u8), wgpu::AdapterInfo)> =
+            all.into_iter().map(|info| (rank(&info), info)).collect();
         ranked.sort_by_key(|(rank, _)| *rank);
         let mut out: Vec<AdapterEntry> = Vec::new();
         for backend in [
@@ -234,10 +373,20 @@ impl Gpu {
     }
 
     pub async fn with_selector_async(selector: DeviceSelector) -> Result<Self> {
-        let instance = wgpu::Instance::default();
-        let mut hits: Vec<wgpu::Adapter> = instance
-            .enumerate_adapters(selector.backends())
-            .await
+        // One backend per `wgpu::Instance`, and only the backends the plan
+        // needs: a losing backend's instance - and the driver it loaded - is
+        // dropped while probing, so the device below is the only thing that
+        // keeps a backend alive. `_probe` is that winning instance; the `Device`
+        // shares its `wgpu_core::Global`, so it stays loaded for as long as the
+        // device does and no further.
+        let plan = backend_plan(Some(&selector));
+        let Some((_probe, adapters)) = probe_plan(&plan) else {
+            return Err(Error::Gpu(format!(
+                "no adapter found for {selector:?} (probed {}); run `demucs adapters` to list what is available",
+                plan_label(&plan)
+            )));
+        };
+        let mut hits: Vec<wgpu::Adapter> = adapters
             .into_iter()
             .filter(|adapter| {
                 let info = adapter.get_info();
@@ -255,7 +404,8 @@ impl Gpu {
 
         if hits.is_empty() {
             return Err(Error::Gpu(format!(
-                "no adapter matched {selector:?}; run `demucs adapters` to list what is available"
+                "no adapter matched {selector:?} in {}; run `demucs adapters` to list what is available",
+                plan_label(&plan)
             )));
         }
         hits.sort_by_key(|a| rank(&a.get_info()));
@@ -310,7 +460,9 @@ impl Gpu {
         let Some((adapter_info, features, limits, device, queue)) = opened else {
             return Err(Error::Gpu(format!(
                 "request_device: {}",
-                skipped.map(|e| e.to_string()).unwrap_or_else(|| "no adapter opened".into())
+                skipped
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "no adapter opened".into())
             )));
         };
 
@@ -362,7 +514,8 @@ impl Gpu {
             )));
         }
         self.uniform_host.borrow_mut()[start..start + data.len()].copy_from_slice(data);
-        self.uniform_used.set(start + data.len().max(16).next_multiple_of(align));
+        self.uniform_used
+            .set(start + data.len().max(16).next_multiple_of(align));
         Ok(DevTensor {
             buffer: Arc::clone(&self.uniform_slot),
             offset: start as u64,
@@ -566,12 +719,7 @@ impl Gpu {
 
     /// Builds a compute pipeline, surfacing WGSL validation errors as errors
     /// rather than as an opaque panic on first dispatch.
-    pub fn pipeline(
-        &self,
-        label: &str,
-        wgsl: &str,
-        entry: &str,
-    ) -> Result<wgpu::ComputePipeline> {
+    pub fn pipeline(&self, label: &str, wgsl: &str, entry: &str) -> Result<wgpu::ComputePipeline> {
         build_pipeline(&self.device, label, wgsl, entry)
     }
 
@@ -606,8 +754,9 @@ impl Gpu {
             .map_or(4, |n| n.get())
             .min(jobs.len());
         let next = AtomicUsize::new(0);
-        let slots: Vec<std::sync::OnceLock<Result<wgpu::ComputePipeline>>> =
-            (0..jobs.len()).map(|_| std::sync::OnceLock::new()).collect();
+        let slots: Vec<std::sync::OnceLock<Result<wgpu::ComputePipeline>>> = (0..jobs.len())
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| loop {
@@ -619,7 +768,9 @@ impl Gpu {
         });
         let mut out = std::collections::HashMap::with_capacity(jobs.len());
         for (slot, job) in slots.into_iter().zip(jobs) {
-            let pipeline = slot.into_inner().expect("every job is picked up by a worker")?;
+            let pipeline = slot
+                .into_inner()
+                .expect("every job is picked up by a worker")?;
             if out.insert(job.label.to_string(), pipeline).is_some() {
                 return Err(Error::Gpu(format!(
                     "duplicate pipeline label {:?}",
@@ -655,7 +806,9 @@ fn build_pipeline(
         cache: None,
     });
     if let Some(error) = pollster::block_on(guard.pop()) {
-        return Err(Error::Gpu(format!("pipeline {label} failed validation: {error}")));
+        return Err(Error::Gpu(format!(
+            "pipeline {label} failed validation: {error}"
+        )));
     }
     Ok(pipeline)
 }
@@ -672,11 +825,7 @@ pub struct PipeJob<'a> {
 
 impl<'a> PipeJob<'a> {
     pub fn new(label: &'a str, wgsl: String, entry: &'a str) -> Self {
-        Self {
-            label,
-            wgsl,
-            entry,
-        }
+        Self { label, wgsl, entry }
     }
 }
 
@@ -724,14 +873,133 @@ mod tests {
         assert!(DeviceSelector::parse("gpu").is_err());
     }
 
+    // -----------------------------------------------------------------------
+    // Backend probing plan
+    //
+    // Which backends get a `wgpu::Instance` is pure policy, and the policy is
+    // what keeps an unused OpenGL instance (and its vendor ICD) from being
+    // loaded and pinned for the life of the process. No GPU is touched below.
+    // -----------------------------------------------------------------------
+
+    /// The plan as `[backends per tier]`, for readable assertions.
+    fn tiers(plan: &[BackendTier]) -> Vec<Vec<wgpu::Backend>> {
+        plan.iter().map(|tier| tier.backends.clone()).collect()
+    }
+
+    /// The unpinned plan the helpers imply: native, then `Dx12` where it exists,
+    /// then `Gl`.
+    fn unpinned_tiers() -> Vec<Vec<wgpu::Backend>> {
+        let mut tiers = vec![primary_backends().to_vec()];
+        if !compat_backends().is_empty() {
+            tiers.push(compat_backends().to_vec());
+        }
+        tiers.push(fallback_backends().to_vec());
+        tiers
+    }
+
+    #[test]
+    fn native_tier_is_os_ordered_and_excludes_gl() {
+        let expected: &[wgpu::Backend] = if cfg!(any(target_os = "macos", target_os = "ios")) {
+            &[wgpu::Backend::Metal, wgpu::Backend::Vulkan]
+        } else {
+            &[wgpu::Backend::Vulkan, wgpu::Backend::Metal]
+        };
+        assert_eq!(primary_backends(), expected);
+        assert!(!primary_backends().contains(&wgpu::Backend::Gl));
+    }
+
+    #[test]
+    fn dx12_is_a_compat_tier_on_windows_only() {
+        if cfg!(target_os = "windows") {
+            assert_eq!(compat_backends(), &[wgpu::Backend::Dx12]);
+        } else {
+            assert!(compat_backends().is_empty());
+        }
+    }
+
+    #[test]
+    fn gl_is_the_fallback_tier() {
+        assert_eq!(fallback_backends(), &[wgpu::Backend::Gl]);
+    }
+
+    #[test]
+    fn explicit_runtime_plans_init_that_backend_alone() {
+        for (spec, api) in [
+            ("vulkan", wgpu::Backend::Vulkan),
+            ("vulkan:1", wgpu::Backend::Vulkan),
+            ("metal", wgpu::Backend::Metal),
+            ("metal:0", wgpu::Backend::Metal),
+            ("dx12", wgpu::Backend::Dx12),
+            ("dx12:2", wgpu::Backend::Dx12),
+            ("gl", wgpu::Backend::Gl),
+            ("gl:2", wgpu::Backend::Gl),
+        ] {
+            let selector = DeviceSelector::parse(spec).unwrap();
+            let plan = backend_plan(Some(&selector));
+            assert_eq!(tiers(&plan), vec![vec![api]], "{spec}: {plan:?}");
+        }
+    }
+
+    #[test]
+    fn unpinned_plans_try_native_backends_first() {
+        let default = backend_plan(None);
+        assert_eq!(tiers(&default), unpinned_tiers(), "{default:?}");
+        // Every unpinned spelling resolves to the same plan: only an explicit
+        // runtime pins a backend.
+        for selector in [DeviceSelector::Auto, DeviceSelector::Name("nvidia".into())] {
+            assert_eq!(backend_plan(Some(&selector)), default, "{selector:?}");
+        }
+    }
+
+    #[test]
+    fn gl_is_only_ever_the_last_tier() {
+        let plan = backend_plan(None);
+        let (last, above) = plan.split_last().expect("a plan has at least one tier");
+        assert_eq!(last.backends, vec![wgpu::Backend::Gl], "{plan:?}");
+        assert!(
+            !above.is_empty(),
+            "native tiers precede the fallback: {plan:?}"
+        );
+        for tier in above {
+            assert!(
+                !tier.backends.contains(&wgpu::Backend::Gl),
+                "GL must not be probed before the fallback tier: {plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_backend_is_probed_twice() {
+        let explicit_gl = DeviceSelector::parse("gl").unwrap();
+        for plan in [
+            backend_plan(None),
+            backend_plan(Some(&DeviceSelector::Auto)),
+            backend_plan(Some(&explicit_gl)),
+        ] {
+            let mut seen: Vec<wgpu::Backend> = Vec::new();
+            for tier in &plan {
+                assert!(
+                    !tier.backends.is_empty(),
+                    "an empty tier probes nothing: {plan:?}"
+                );
+                for backend in &tier.backends {
+                    assert!(
+                        !seen.contains(backend),
+                        "{backend:?} is probed twice: {plan:?}"
+                    );
+                    seen.push(*backend);
+                }
+            }
+        }
+    }
+
     /// `AdapterInfo` has no `Default` and keeps gaining fields, so build one from
-    /// a real adapter rather than listing them.
+    /// a real adapter rather than listing them. Probing goes through the same
+    /// tiered helper the arena tests use: native backends first, never
+    /// `Backends::all()`.
     fn adapter_info_with_width(min: u32, max: u32) -> wgpu::AdapterInfo {
-        let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
-            .into_iter()
-            .next()
-            .expect("a test machine running this suite has an adapter");
+        let (_probe, adapter) =
+            probe_best_adapter().expect("a test machine running this suite has an adapter");
         let mut info = adapter.get_info();
         info.subgroup_min_size = min;
         info.subgroup_max_size = max;
