@@ -1471,7 +1471,58 @@ impl Kernels {
         // time axis' 801 queries would lose far more to the smaller tile's
         // worse loads-per-FMA than they gain from the padding.
         let narrow_m = job.m <= 64;
-        let (pipeline, name, tile) = if row_bias.is_some() {
+        // The row-bias GEMMs are the convolution projections, whose M is the
+        // output-channel count: 96 and 192 in this checkpoint. A 128-row tile
+        // wastes 25% of the work at 96 and a whole tile at 192; the 96-row and
+        // 64-row variants were compiled for that and never wired. Selected by
+        // geometry, with `DEMUCS_BIAS_TILE` to force one for an A/B.
+        // The row-bias GEMMs are the convolution projections. Their M is the
+        // output-channel count, 96 and 192 in this checkpoint, and the 128-row
+        // square tile wastes 25% of the work at 96 and a whole tile at 192. The
+        // 96-row variant fits both exactly: measured 1045 -> 945 ms per segment
+        // on an M4 (the 64-row one lands at 988). An M that 96 does not divide
+        // falls back to the square tile, and `DEMUCS_BIAS_TILE` still forces a
+        // tier for an A/B.
+        let bias_tile = if row_bias.is_none() {
+            None
+        } else {
+            let auto = || {
+                if job.m % shaders::BM96 == 0 {
+                    2
+                } else if job.m <= shaders::BM64 {
+                    // One exact 64-row tile; a 128-row tile would waste half.
+                    1
+                } else {
+                    0
+                }
+            };
+            let tier = match std::env::var("DEMUCS_BIAS_TILE").ok().as_deref() {
+                Some("bm96") => 2,
+                Some("bm64") => 1,
+                Some("square") => 0,
+                Some(other) => {
+                    eprintln!("DEMUCS_BIAS_TILE={other} is not bm96|bm64|square; using auto");
+                    auto()
+                }
+                None => auto(),
+            };
+            match tier {
+                2 => Some((
+                    &self.gemm_batched_bm96_bn128_row_bias,
+                    "gemm_batched_row_bias_bm96",
+                    (shaders::BM96, shaders::BN),
+                )),
+                1 => Some((
+                    &self.gemm_batched_bm64_bn128_row_bias,
+                    "gemm_batched_row_bias_bm64",
+                    (shaders::BM64, shaders::BN),
+                )),
+                _ => None,
+            }
+        };
+        let (pipeline, name, tile) = if let Some(chosen) = bias_tile {
+            chosen
+        } else if row_bias.is_some() {
             (
                 &self.gemm_batched_row_bias,
                 "gemm_batched_row_bias",
