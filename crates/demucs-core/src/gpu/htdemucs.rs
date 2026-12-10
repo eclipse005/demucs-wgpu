@@ -1431,38 +1431,30 @@ impl GpuHtdemucsRunner {
         let dim = q.shape[1];
         let heads = self.config.t_heads;
         let d_head = dim / heads;
-        // The split lands (batch, heads, tokens, d_head) — batch-major, which is
-        // what the two-level batch addressing reads: outer = segment, inner =
-        // head.
-        let mut split = |x: &DevTensor, tokens: usize, label: String| -> Result<DevTensor> {
-            let tmp = arena.tensor(gpu, &[x.shape[0], heads, d_head], &format!("{label}.split"))?;
-            kernels.transpose(gpu, arena, recorder, x, &tmp, batch, tokens, heads, d_head)?;
-            Ok(tmp.with_shape(vec![batch * heads, tokens, d_head])?)
-        };
-        let q_h = split(q, q_tokens, format!("{label}.qh"))?;
-        let k_h = split(k, k_tokens, format!("{label}.kh"))?;
-        let v_h = split(v, k_tokens, format!("{label}.vh"))?;
-
         let scores = arena.tensor(
             gpu,
             &[batch * heads, q_tokens, k_tokens],
             &format!("{label}.scores"),
         )?;
         kernels.gemm_into(
-            gpu, arena, recorder, &q_h, &k_h, &scores,
+            gpu, arena, recorder, q, k, &scores,
             GemmJob {
                 m: q_tokens,
                 n: k_tokens,
                 k: d_head,
-                lda: d_head,
-                ldb: d_head,
+                // `q`/`k` stay in their projection layout `[batch*tokens, dim]`:
+                // the head is an offset inside the row (`a_inner`) and the row
+                // stride is `dim`, so the head-split transpose they used to go
+                // through is gone. The k traversal per output is unchanged.
+                lda: dim,
+                ldb: dim,
                 ldc: k_tokens,
                 batches: batch * heads,
                 inner_count: heads,
-                a_outer: heads * q_tokens * d_head,
-                a_inner: q_tokens * d_head,
-                b_outer: heads * k_tokens * d_head,
-                b_inner: k_tokens * d_head,
+                a_outer: q_tokens * dim,
+                a_inner: d_head,
+                b_outer: k_tokens * dim,
+                b_inner: d_head,
                 c_outer: heads * q_tokens * k_tokens,
                 c_inner: q_tokens * k_tokens,
                 transb: true,
@@ -1482,34 +1474,32 @@ impl GpuHtdemucsRunner {
             gpu, arena, recorder, &scores, &stats, batch * heads * q_tokens, k_tokens,
             softmax_scale,
         )?;
-        let context = arena.tensor(
-            gpu,
-            &[batch * heads, q_tokens, d_head],
-            &format!("{label}.ctx"),
-        )?;
         kernels.gemm_scores_av_into(
-            gpu, arena, recorder, &scores, &stats, &v_h, &context,
+            gpu, arena, recorder, &scores, &stats, v, out,
             GemmJob {
                 m: q_tokens,
                 n: d_head,
                 k: k_tokens,
                 lda: k_tokens,
-                ldb: d_head,
-                ldc: d_head,
+                // Same in-place trick for `v`: row stride `dim`, head at `d_head`.
+                ldb: dim,
+                // ... and for the output: `cbase + row*ldc + col` is exactly the
+                // merged `[batch*tokens, dim]` address when the head is folded
+                // into the base and the row stride is `dim`, so the head-merge
+                // transpose is gone too.
+                ldc: dim,
                 batches: batch * heads,
                 inner_count: heads,
                 a_outer: heads * q_tokens * k_tokens,
                 a_inner: q_tokens * k_tokens,
-                b_outer: heads * k_tokens * d_head,
-                b_inner: k_tokens * d_head,
-                c_outer: heads * q_tokens * d_head,
-                c_inner: q_tokens * d_head,
+                b_outer: k_tokens * dim,
+                b_inner: d_head,
+                c_outer: q_tokens * dim,
+                c_inner: d_head,
                 transb: false,
             },
             softmax_scale,
-        )?;
-        // Head merge: (batch, heads, tokens, d_head) -> (batch, tokens, dim).
-        kernels.transpose(gpu, arena, recorder, &context, out, batch, heads, q_tokens, d_head)
+        )
     }
 }
 
