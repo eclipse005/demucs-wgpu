@@ -2,6 +2,10 @@
 
 **基于 wgpu 的 HTDemucs v4 音乐源分离（Rust 实现）。**
 
+[![GitHub stars](https://img.shields.io/github/stars/eclipse005/demucs-wgpu?style=flat-square&logo=github&color=f59e0b)](https://github.com/eclipse005/demucs-wgpu/stargazers) [![GitHub forks](https://img.shields.io/github/forks/eclipse005/demucs-wgpu?style=flat-square&logo=github)](https://github.com/eclipse005/demucs-wgpu/network/members) [![License](https://img.shields.io/github/license/eclipse005/demucs-wgpu?style=flat-square&color=16a34a)](LICENSE)
+
+[![Windows](https://img.shields.io/badge/Windows-x64-0078D6?style=flat-square&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZiI%2BPHBhdGggZD0iTTAsMEgxMS4zNzdWMTEuMzcySDBaTTEyLjYyMywwSDI0VjExLjM3MkgxMi42MjNaTTAsMTIuNjIzSDExLjM3N1YyNEgwWm0xMi42MjMsMEgyNFYyNEgxMi42MjMiLz48L3N2Zz4%3D)](#安装) [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-111111?style=flat-square&logo=apple&logoColor=white)](#安装) [![Linux](https://img.shields.io/badge/Linux-x86__64-FCC624?style=flat-square&logo=linux&logoColor=111111)](#安装)
+
 [English](README.md) · **简体中文**
 
 Meta [HTDemucs v4](https://huggingface.co/adefossez/HTDemucs)（`htdemucs`、`htdemucs_ft`）的轻量级跨平台 Rust 实现，使用 [wgpu](https://github.com/gfx-rs/wgpu) 进行 GPU 加速。手写 CPU + wgpu 推理——不依赖 Python、torch，也不需要 CUDA 工具链。
@@ -87,7 +91,7 @@ demucs separate <input.wav> -o <out-dir|out.wav> [options]
       --dump-trace <dir>      记录首块激活（仅单网络）
 ```
 
-其他子命令：`demucs adapters`（列出 wgpu 适配器）、`info`（模型配置与派生层表）、`compare`（两个 WAV 的 SNR），以及开发工具 `bench`、`profile`、`kernels`。内置的默认检查点路径与作者机器绑定——请通过 `--model <path>` 指定自己的权重。
+其他子命令：`demucs adapters`（列出 wgpu 适配器）、`info`（模型配置与派生层表）、`compare`（两个 WAV 的 SNR），以及开发工具 `bench`、`profile`、`kernels`。内置的默认检查点路径与作者机器绑定——请通过 `--model <path>` 指定自己的权重。仅支持 `htdemucs` 家族（`htdemucs` 与 `htdemucs_ft`），输入为 float WAV。Vulkan 是验证过的 GPU 路径；CPU 路径任意平台可用。
 
 ### 作为库使用
 
@@ -116,49 +120,6 @@ let stems = sep.separate_with_progress(&left, &right, 44100, &mut |p| {
 ```
 
 `htdemucs_ft` 以相同方式从其**目录**加载（`ModelVariant::FineTuned`）。`Demucs::separate_file(path, &mut on_progress)` 直接读取 WAV（单声道会复制为立体声）；`from_bytes` 接受内存中的检查点。完整 API 见 `cargo doc -p demucs-core`。
-
-### 后端支持
-
-| 后端 | 状态 |
-|------|------|
-| CPU（宿主前向，rayon + `gemm`） | 支持 |
-| wgpu —— **Vulkan** | 支持；经过验证的路径 |
-| wgpu —— Metal / OpenGL | 可经 wgpu 编译运行；仅在 Vulkan 上做过验证 |
-| wgpu —— DX12 | 依赖驱动；建议使用 Vulkan |
-
-### 范围
-
-仅推理，且仅覆盖 `htdemucs` 家族：`htdemucs` 与 `htdemucs_ft`。有意不支持：`mdx_*`、`hdemucs_mmi`、v3 `Demucs`、`htdemucs_6s`（六轨，不同架构）、训练、mp3/flac 读写（仅 float WAV）、上游 CLI 的 `--jobs` / 分段模型集成。
-
-### 性能（实测）
-
-与 Python 参考实现的数值对齐（`shifts=0`，本移植的验收门槛）：
-
-| 检查项 | 结果 |
-|--------|------|
-| 设备 vs Python，1 s 片段（人声） | **124.15 dB** SNR |
-| 设备 vs Python，完整 176.3 s 曲目（人声） | **129.13 dB** SNR |
-| 设备 vs Python，20 s 片段（人声） | **125.78 dB** SNR |
-| 宿主（CPU）完整曲目，人声 | 125.69 dB SNR |
-
-速度，测量于 10 GB NVIDIA P104-100（无 fp16，串行）。两行 176.3 s 在同一会话中对同一输入背靠背测得：
-
-| 路径 | 输入 | 墙钟时间 | RTFx |
-|------|------|----------|------|
-| torch + CUDA（参考），同会话 | 176.3 s 曲目 | 8.86 s | **19.90x** |
-| **本移植，wgpu / Vulkan（独立显卡）** | 176.3 s 曲目 | 9.82 s | **17.96x** |
-| 本移植，wgpu / Vulkan（Intel 核显） | 176.3 s 曲目 | 72.1 s | 2.45x |
-| 本移植，CPU（宿主） | 176.3 s 曲目 | 48.7 s | 3.62x |
-| 本移植，wgpu / Vulkan（独立显卡） | 20 s 片段 | 1.28 s | 15.6x |
-
-`htdemucs_ft` 人声专项——ASR 消费者实际随包分发的模型——对照参考实现（经 `apply_model`、采用本移植的设置：`shifts=0`、`overlap=0.25`、`split=True`）的验收数字：
-
-| 输入 | 参考（CUDA） | 本移植（Vulkan） | 对参考 SNR |
-|------|--------------|------------------|------------|
-| 20 s 片段 | 1.87 s / 10.7x | 0.92 s / **21.7x** | 125.34 dB |
-| 176.3 s 曲目 | 7.99 s / **22.06x** | 6.51 s / **27.08x** | 127.17 dB |
-
-本机的测量会话存在 ±4% 漂移，因此背靠背的成对运行才是有意义的比较；参考方法学见 `tools/ft_vocals_reference.py`。
 
 ### 为什么选择 wgpu？
 

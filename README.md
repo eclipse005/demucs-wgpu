@@ -2,6 +2,10 @@
 
 **HTDemucs v4 music source separation in Rust with wgpu.**
 
+[![GitHub stars](https://img.shields.io/github/stars/eclipse005/demucs-wgpu?style=flat-square&logo=github&color=f59e0b)](https://github.com/eclipse005/demucs-wgpu/stargazers) [![GitHub forks](https://img.shields.io/github/forks/eclipse005/demucs-wgpu?style=flat-square&logo=github)](https://github.com/eclipse005/demucs-wgpu/network/members) [![License](https://img.shields.io/github/license/eclipse005/demucs-wgpu?style=flat-square&color=16a34a)](LICENSE)
+
+[![Windows](https://img.shields.io/badge/Windows-x64-0078D6?style=flat-square&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZiI%2BPHBhdGggZD0iTTAsMEgxMS4zNzdWMTEuMzcySDBaTTEyLjYyMywwSDI0VjExLjM3MkgxMi42MjNaTTAsMTIuNjIzSDExLjM3N1YyNEgwWm0xMi42MjMsMEgyNFYyNEgxMi42MjMiLz48L3N2Zz4%3D)](#install) [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-111111?style=flat-square&logo=apple&logoColor=white)](#install) [![Linux](https://img.shields.io/badge/Linux-x86__64-FCC624?style=flat-square&logo=linux&logoColor=111111)](#install)
+
 **English** · [简体中文](README.zh-CN.md)
 
 A lightweight, cross-platform Rust implementation of Meta's [HTDemucs v4](https://huggingface.co/adefossez/HTDemucs) (`htdemucs`, `htdemucs_ft`), using [wgpu](https://github.com/gfx-rs/wgpu) for GPU acceleration. Hand-written CPU + wgpu inference — no Python, no torch, no CUDA toolkit.
@@ -87,7 +91,7 @@ demucs separate <input.wav> -o <out-dir|out.wav> [options]
       --dump-trace <dir>      record first-chunk activations (single network only)
 ```
 
-Other subcommands: `demucs adapters` (list wgpu adapters), `info` (model config and derived layer table), `compare` (SNR between two WAVs), and the dev tools `bench`, `profile`, `kernels`. The built-in default checkpoint paths are machine-specific — pass `--model <path>` to use your own.
+Other subcommands: `demucs adapters` (list wgpu adapters), `info` (model config and derived layer table), `compare` (SNR between two WAVs), and the dev tools `bench`, `profile`, `kernels`. The built-in default checkpoint paths are machine-specific — pass `--model <path>` to use your own. Only the `htdemucs` family is supported (`htdemucs` and `htdemucs_ft`), with float WAV input. Vulkan is the validated GPU path; the CPU path runs anywhere.
 
 ### Library
 
@@ -116,49 +120,6 @@ let stems = sep.separate_with_progress(&left, &right, 44100, &mut |p| {
 ```
 
 `htdemucs_ft` loads the same way but from its **directory** (`ModelVariant::FineTuned`). `Demucs::separate_file(path, &mut on_progress)` reads a WAV directly (mono is duplicated to stereo); `from_bytes` accepts in-memory checkpoints. See `cargo doc -p demucs-core` for the full API.
-
-### Backend support
-
-| Backend | Status |
-|---------|--------|
-| CPU (host forward, rayon + `gemm`) | supported |
-| wgpu — **Vulkan** | supported; the validated path |
-| wgpu — Metal / OpenGL | compile and run via wgpu; validated on Vulkan only |
-| wgpu — DX12 | driver-dependent; Vulkan is recommended |
-
-### Scope
-
-Inference only, and only the `htdemucs` family: `htdemucs` and `htdemucs_ft`. Not implemented (by design): `mdx_*`, `hdemucs_mmi`, the v3 `Demucs`, `htdemucs_6s` (6 stems, a different architecture), training, mp3/flac I/O (float WAV only), and the upstream CLI's `--jobs` / segment-model ensemble.
-
-### Performance (measured)
-
-Numerical alignment against the Python reference (`shifts=0`, the port's acceptance gate):
-
-| Check | Result |
-|-------|--------|
-| Device vs Python, 1 s segment (vocals) | **124.15 dB** SNR |
-| Device vs Python, full 176.3 s track (vocals) | **129.13 dB** SNR |
-| Device vs Python, 20 s clip (vocals) | **125.78 dB** SNR |
-| Host (CPU) full track, vocals | 125.69 dB SNR |
-
-Speed, measured on a 10 GB NVIDIA P104-100 (no fp16, serial). The two 176.3 s rows were measured back to back on the same input in the same session:
-
-| Path | Input | Wall clock | RTFx |
-|------|-------|-----------|------|
-| torch + CUDA (reference), same session | 176.3 s track | 8.86 s | **19.90x** |
-| **this port, wgpu / Vulkan (dGPU)** | 176.3 s track | 9.82 s | **17.96x** |
-| this port, wgpu / Vulkan (Intel iGPU) | 176.3 s track | 72.1 s | 2.45x |
-| this port, CPU (host) | 176.3 s track | 48.7 s | 3.62x |
-| this port, wgpu / Vulkan (dGPU) | 20 s clip | 1.28 s | 15.6x |
-
-Acceptance numbers for the `htdemucs_ft` vocals specialist — the model an ASR consumer ships — against the reference run through `apply_model` with the port's settings (`shifts=0`, `overlap=0.25`, `split=True`):
-
-| Input | Reference (CUDA) | This port (Vulkan) | SNR vs reference |
-|-------|------------------|--------------------|------------------|
-| 20 s clip | 1.87 s / 10.7x | 0.92 s / **21.7x** | 125.34 dB |
-| 176.3 s track | 7.99 s / **22.06x** | 6.51 s / **27.08x** | 127.17 dB |
-
-Measurement sessions drift ±4% on this machine, so paired back-to-back runs are the meaningful comparison; the reference methodology is documented in `tools/ft_vocals_reference.py`.
 
 ### Why wgpu?
 
