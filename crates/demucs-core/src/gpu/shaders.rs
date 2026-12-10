@@ -4214,6 +4214,23 @@ fn heads_permute(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocatio
 /// the zero `pad_for_ispec` would have added. Inverse twiddles are `exp(+2πi…)`,
 /// matching rustfft; the store applies `window / sqrt(nfft)`, which is the
 /// host's `normalized=True` inverse scale times the Hann window.
+/// 4096-point real inverse FFT, one workgroup per frame, bit-identical to the
+/// host association.
+///
+/// On an M4 this dispatch is **77 ms** of an 850 ms 7.8 s chunk, and it is at
+/// its order-preserving limit. Replaying it twice costs +77 ms, but the work
+/// inside does not move the clock: replacing the integer divides with shifts,
+/// the per-butterfly `cos`/`sin` with constants, the strided spectrum reads
+/// with contiguous ones, or removing the barriers each left the chunk within
+/// 2 ms, and a scalar SoA shared layout was 13 ms slower. The one lever that
+/// does move it is the footprint: a 16 KiB shared array fits two workgroups
+/// per core and is 52 ms faster, but a 4096-point FFT needs 32 KiB and
+/// halving it changes the summation order (as do radix-4, Stockham and the
+/// split-FFT forms), so the kernel stays.
+///
+/// (`demucs profile`'s `ispec.ifft` line times the **host** STFT, not this
+/// kernel; the iSTFT price above comes from the `DEMUCS_ISTFT_SKIP` ablation
+/// on `demucs bench`.)
 pub fn istft_irfft4096() -> String {
     r#"
 @group(0) @binding(0) var<storage, read> X: array<f32>;
