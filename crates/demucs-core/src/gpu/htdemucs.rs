@@ -2606,16 +2606,11 @@ impl GpuHtdemucsRunner {
                     &format!("tencoder.{index}.pad"),
                 )?;
                 // The pad columns are read by the conv's gather as if they were
-                // zero, and `copy_pitched_into` writes only the real columns —
-                // a fresh buffer was zero because wgpu zeroes new buffers, but a
-                // recycled one is not, and the pool hands this buffer back
-                // every chunk. Zero it on the device first: a device-side pass
-                // over a few MB is nothing next to the conv, while the host
-                // `Arena::clear` would be a PCIe round trip at ~520 MB/s.
-                // Zeroing the whole tensor rather than the tail because the
-                // tail is not a contiguous region — it is the last few columns
-                // of every row.
-                kernels.fill_zero_into(gpu, arena, &mut recorder, &wide, wide.len())?;
+                // zero. `copy_pitched_into` walks the whole destination and
+                // writes those columns as zero itself, which is why there is no
+                // separate `fill_zero` pass here: a recycled arena buffer is
+                // not zero, and one pass that both copies and pads is cheaper
+                // than zeroing the tensor and then overwriting its real columns.
                 // Per-row copy: the wider destination has a larger row stride,
                 // so a flat copy would shift every channel after the first.
                 kernels.copy_pitched_into(

@@ -3517,7 +3517,7 @@ impl Kernels {
                 (&ge.buffer, ge.offset, 16),
             ],
         );
-        let (gx, gy) = row_grid((batch * rows * cols).div_ceil(ROW_THREADS));
+        let (gx, gy) = row_grid((batch * dst_rows * dst_pitch).div_ceil(ROW_THREADS));
         recorder.dispatch("copy_pitched", &self.copy_pitched, &group, (gx, gy, 1));
         Ok(())
     }

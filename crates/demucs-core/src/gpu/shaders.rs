@@ -3338,17 +3338,25 @@ const GRID_X: u32 = 65535u;
 fn copy_pitched(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
     let rows = gd.y;
     let cols = gd.z;
-    let total = gd.x * rows * cols;
+    // Walk the *destination*, not the source region: the columns past `cols`
+    // are the padding a wider row stride introduces, and writing them as zero
+    // here is what lets the callers drop their separate `fill_zero` pass.
+    let per_batch = ge.x * ge.y;
+    let total = gd.x * per_batch;
     let i = (wid.y * GRID_X + wid.x) * {threads}u + lid.x;
     if (i >= total) {{ return; }}
 
-    let per_batch = rows * cols;
     let batch = i / per_batch;
     let rest = i % per_batch;
-    let row = rest / cols;
-    let col = rest % cols;
+    let row = rest / ge.y;
+    let col = rest % ge.y;
+    let dst = (batch * ge.x + row) * ge.y + col;
 
-    Out[(batch * ge.x + row) * ge.y + col] = X[(batch * rows + row) * gd.w + col];
+    if (row < rows && col < cols) {{
+        Out[dst] = X[(batch * rows + row) * gd.w + col];
+    }} else {{
+        Out[dst] = 0.0;
+    }}
 }}
 "#,
         threads = ROW_THREADS
