@@ -354,6 +354,8 @@ pub struct Kernels {
     /// Both tiles 64 wide, for the frequency axis' `60 x 60` attention problem:
     /// there a 128-row M tile computes more zeros than results.
     gemm_transb_bm64: wgpu::ComputePipeline,
+    gemm_transb_bm96: wgpu::ComputePipeline,
+    gemm_transb_bm64_bn128: wgpu::ComputePipeline,
     gemm_batched_bm64: wgpu::ComputePipeline,
     /// Single-batch transb with Linear bias in the epilogue.
     gemm_transb_plain_bias: wgpu::ComputePipeline,
@@ -497,6 +499,12 @@ impl Kernels {
             PipeJob::new("gemm_f32_batched_bn64", shaders::gemm_batched_bn64(), "gemm"),
             PipeJob::new("gemm_f32_batched_bn64_row_exp", shaders::gemm_batched_bn64_row_exp(), "gemm"),
             PipeJob::new("gemm_f32_transb_bm64", shaders::gemm_transb_bm64(), "gemm"),
+            PipeJob::new("gemm_f32_transb_bm96", shaders::gemm_transb_bm96(), "gemm"),
+            PipeJob::new(
+                "gemm_f32_transb_bm64_bn128",
+                shaders::gemm_transb_bm64_bn128(),
+                "gemm",
+            ),
             PipeJob::new("gemm_f32_batched_bm64", shaders::gemm_batched_bm64(), "gemm"),
             PipeJob::new("gemm_f32_transb_plain_bias", shaders::gemm_transb_plain_bias(), "gemm"),
             PipeJob::new("gemm_f32_bias", shaders::gemm_bias(), "gemm"),
@@ -573,6 +581,8 @@ impl Kernels {
             gemm_batched_bn64: take("gemm_f32_batched_bn64")?,
             gemm_batched_bn64_row_exp: take("gemm_f32_batched_bn64_row_exp")?,
             gemm_transb_bm64: take("gemm_f32_transb_bm64")?,
+            gemm_transb_bm96: take("gemm_f32_transb_bm96")?,
+            gemm_transb_bm64_bn128: take("gemm_f32_transb_bm64_bn128")?,
             gemm_batched_bm64: take("gemm_f32_batched_bm64")?,
             gemm_transb_plain_bias: take("gemm_f32_transb_plain_bias")?,
             gemm_bias: take("gemm_f32_bias")?,
@@ -1541,7 +1551,30 @@ impl Kernels {
                 (true, true, false) if shaders::transb_plain_for_single_batch() => {
                     (&self.gemm_transb_plain, "gemm_transb", square)
                 }
-                (_, true, false) => (&self.gemm_transb, "gemm_transb", square),
+                // The batched `Q K^T` has `k = dim_head = 64`, so its tile is
+                // all prologue: an exact 96-row tile (m = 2688 divides by it)
+                // runs 942.7 -> 849.3 ms per segment on an M4, while the 64-row
+                // one lands at 899. Square is kept when 96 does not divide the M
+                // or when this is the single-batch transposed Linear.
+                (_, true, false) => match std::env::var("DEMUCS_QK_TILE").ok().as_deref() {
+                    Some("bm96") => (
+                        &self.gemm_transb_bm96,
+                        "gemm_transb_bm96",
+                        (shaders::BM96, shaders::BN),
+                    ),
+                    Some("bm64") => (
+                        &self.gemm_transb_bm64_bn128,
+                        "gemm_transb_bm64",
+                        (shaders::BM64, shaders::BN),
+                    ),
+                    Some("square") => (&self.gemm_transb, "gemm_transb", square),
+                    _ if job.batches > 1 && job.m % shaders::BM96 == 0 => (
+                        &self.gemm_transb_bm96,
+                        "gemm_transb_bm96",
+                        (shaders::BM96, shaders::BN),
+                    ),
+                    _ => (&self.gemm_transb, "gemm_transb", square),
+                },
             }
         };
         let grid = job.grid_with(tile.0, tile.1);

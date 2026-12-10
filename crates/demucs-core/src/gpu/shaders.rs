@@ -320,6 +320,17 @@ pub fn gemm_transb_bm64() -> String {
     gemm_impl_with(Tile::bm64_bn64(), true, true, GemmEpilogue::None)
 }
 
+/// The QK product's wider-M variants: `m = 2688` divides exactly by both 96 and
+/// 64, so the choice is pure per-tile efficiency and was only ever A/B'd on the
+/// CPU path. Selected by `DEMUCS_QK_TILE` for a GPU measurement.
+pub fn gemm_transb_bm96() -> String {
+    gemm_impl_with(Tile::bm96_bn128(), true, true, GemmEpilogue::None)
+}
+
+pub fn gemm_transb_bm64_bn128() -> String {
+    gemm_impl_with(Tile::bm64_bn128(), true, true, GemmEpilogue::None)
+}
+
 pub fn gemm_batched_bm64() -> String {
     gemm_impl_with(Tile::bm64_bn64(), true, false, GemmEpilogue::None)
 }
