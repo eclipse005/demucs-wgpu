@@ -18,8 +18,9 @@
 //! library consumer keeps the system allocator unless it opts in.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::cell::UnsafeCell;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Alignment every cached block is allocated with, and the largest the cache
 /// will serve. A request needing more falls through to the system allocator.
@@ -85,8 +86,70 @@ struct FreeList {
 unsafe impl Send for FreeList {}
 unsafe impl Sync for FreeList {}
 
+/// A lock that never allocates.
+///
+/// A global allocator must not use `std::sync::Mutex`: its first `lock()`
+/// lazily initializes a pthread mutex through `OnceBox`, which allocates on the
+/// heap, which re-enters this allocator and recurses until the stack guard page
+/// is hit. On macOS that is a SIGSEGV before `main` prints a single line
+/// (measured: `demucs adapters` crashed with `KERN_PROTECTION_FAILURE`, the
+/// backtrace alternating between `CachingAllocator::alloc` and
+/// `OnceBox<Mutex>::initialize`). A compare-and-swap spin lock needs no memory
+/// of its own.
+pub struct SpinLock<T> {
+    locked: AtomicBool,
+    value: UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Sync for SpinLock<T> {}
+
+impl<T> SpinLock<T> {
+    pub const fn new(value: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    pub fn lock(&self) -> SpinGuard<'_, T> {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        SpinGuard { lock: self }
+    }
+}
+
+pub struct SpinGuard<'a, T> {
+    lock: &'a SpinLock<T>,
+}
+
+impl<T> Deref for SpinGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: the guard holds the lock, so no other guard can alias it.
+        unsafe { &*self.lock.value.get() }
+    }
+}
+
+impl<T> DerefMut for SpinGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: the guard holds the exclusive lock.
+        unsafe { &mut *self.lock.value.get() }
+    }
+}
+
+impl<T> Drop for SpinGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
+}
+
 pub struct CachingAllocator {
-    free: Mutex<FreeList>,
+    free: SpinLock<FreeList>,
     cached_bytes: AtomicUsize,
     hits: AtomicUsize,
     misses: AtomicUsize,
@@ -95,7 +158,7 @@ pub struct CachingAllocator {
 impl CachingAllocator {
     pub const fn new() -> Self {
         Self {
-            free: Mutex::new(FreeList {
+            free: SpinLock::new(FreeList {
                 small: [[std::ptr::null_mut(); SLOTS_PER_CLASS]; 21],
                 small_len: [0; 21],
                 large_class: [0; LARGE_CLASSES],
@@ -131,7 +194,7 @@ unsafe impl GlobalAlloc for CachingAllocator {
         }
         let class = size_class(layout.size());
         {
-            let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            let mut free = self.free.lock();
             let taken = match class_index(class) {
                 Some(index) => {
                     let len = free.small_len[index] as usize;
@@ -173,7 +236,7 @@ unsafe impl GlobalAlloc for CachingAllocator {
         }
         let class = size_class(layout.size());
         let room = self.cached_bytes.load(Ordering::Relaxed) + class <= MAX_CACHED_BYTES;
-        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let mut free = self.free.lock();
         let stored = if room {
             match class_index(class) {
                 Some(index) => {

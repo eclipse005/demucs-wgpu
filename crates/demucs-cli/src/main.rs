@@ -824,12 +824,19 @@ fn kernels(args: KernelArgs) -> Result<()> {
     let repeats = args.repeats;
     let (hits, misses) = allocator_stats();
     println!("allocator: {hits} hits / {misses} misses so far");
-    println!(
-        "cpu features: avx2={} fma={} avx512f={} avx512vnni={} | rayon threads={} | gemm backend={}",
+    // Host SIMD banner: `is_x86_feature_detected!` only exists on x86, so the
+    // whole probe must be behind `cfg` or the ARM build does not compile.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let (avx2, fma, avx512f, avx512vnni) = (
         is_x86_feature_detected!("avx2"),
         is_x86_feature_detected!("fma"),
         is_x86_feature_detected!("avx512f"),
         is_x86_feature_detected!("avx512vnni"),
+    );
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let (avx2, fma, avx512f, avx512vnni) = (false, false, false, false);
+    println!(
+        "cpu features: avx2={avx2} fma={fma} avx512f={avx512f} avx512vnni={avx512vnni} | rayon threads={} | gemm backend={}",
         rayon::current_num_threads(),
         if demucs_core::demucs::ops::use_ndarray_gemm() { "ndarray" } else { "gemm" },
     );
