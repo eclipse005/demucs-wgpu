@@ -3538,10 +3538,23 @@ fn group_norm_partial(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invo
 
     var sum = 0.0;
     var sum_sq = 0.0;
-    for (var local = start + lid.x; local < end; local = local + THREADS) {{
-        let v = X[base + group_norm_index(local, len, len_stride, channel_stride)];
+    // One division per thread instead of one per element. The flat `local`
+    // order is untouched, so every thread visits the same elements in the same
+    // sequence and the reduction tree is bit-identical.
+    let first = start + lid.x;
+    let c0 = first / len;
+    var t = first - c0 * len;
+    var idx = c0 * channel_stride + t * len_stride;
+    for (var local = first; local < end; local = local + THREADS) {{
+        let v = X[base + idx];
         sum = sum + v;
         sum_sq = fma(v, v, sum_sq);
+        t = t + THREADS;
+        idx = idx + THREADS * len_stride;
+        while (t >= len) {{
+            t = t - len;
+            idx = idx + channel_stride - len * len_stride;
+        }}
     }}
     partial_sum[lid.x] = sum;
     partial_sq[lid.x] = sum_sq;
@@ -3668,16 +3681,34 @@ fn group_norm_apply(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invoca
     // one line per lane. Measured on the 1.376M-element slices: 0.91 ms →
     // 0.06 ms per dispatch.
     if (channel_stride == 1u && len_stride == per_group) {{
-        for (var local = start + lid.x; local < end; local = local + THREADS) {{
+        let first = start + lid.x;
+        var t = first % per_group;
+        for (var local = first; local < end; local = local + THREADS) {{
             let offset = base + local;
-            let channel = group * per_group + local % per_group;
+            let channel = group * per_group + t;
             Out[offset] = (X[offset] - mean) * scale * Gamma[channel] + Beta[channel];
+            t = t + THREADS;
+            while (t >= per_group) {{
+                t = t - per_group;
+            }}
         }}
     }} else {{
-        for (var local = start + lid.x; local < end; local = local + THREADS) {{
-            let offset = base + group_norm_index(local, len, len_stride, channel_stride);
-            let channel = group * per_group + local / len;
+        let first = start + lid.x;
+        let c0 = first / len;
+        var t = first - c0 * len;
+        var c = c0;
+        var idx = c0 * channel_stride + t * len_stride;
+        for (var local = first; local < end; local = local + THREADS) {{
+            let offset = base + idx;
+            let channel = group * per_group + c;
             Out[offset] = (X[offset] - mean) * scale * Gamma[channel] + Beta[channel];
+            t = t + THREADS;
+            idx = idx + THREADS * len_stride;
+            while (t >= len) {{
+                t = t - len;
+                c = c + 1u;
+                idx = idx + channel_stride - len * len_stride;
+            }}
         }}
     }}
 }}
