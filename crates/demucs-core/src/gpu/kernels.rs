@@ -2499,6 +2499,13 @@ impl Kernels {
         // more than the first.
         let group_size = shape.per_group * shape.len;
         let segments = group_size.div_ceil(GROUP_NORM_SEGMENT_ELEMENTS).max(1);
+        if std::env::var_os("DEMUCS_PROFILE_NORMS").is_some() {
+            eprintln!(
+                "group_norm rows={} groups={} per_group={} len={} group_size={} segments={} len_stride={} chan_stride={}",
+                shape.rows, shape.groups, shape.per_group, shape.len, group_size, segments,
+                shape.len_stride, shape.channel_stride
+            );
+        }
         if segments > 1 {
             let pairs = shape.rows * shape.groups;
             let segment_len = group_size.div_ceil(segments);
