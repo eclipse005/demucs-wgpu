@@ -1493,7 +1493,8 @@ fn glu(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid:
     let total = gd.x * half;
     if (i >= total) {{ return; }}
     let row = i / half;
-    let col = i % half;
+    // `col = i - row*half` instead of a second division by the same divisor.
+    let col = i - row * half;
     let base = row * half * 2u;
     let gate = X[base + half + col];
     Out[i] = X[base + col] * (1.0 / (1.0 + exp(-gate)));
