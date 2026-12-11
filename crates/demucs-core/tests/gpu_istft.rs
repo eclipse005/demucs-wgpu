@@ -173,3 +173,81 @@ fn device_stft_matches_the_host_on_a_short_segment() {
         "device stft {snr:.2} dB, want > 100 against the host spectrogram"
     );
 }
+
+/// The split IRFFT must be bit-identical to the 32 KiB single-workgroup form:
+/// its halves run the same butterflies, and the finish dispatch runs stage 11
+/// on the same operands. Byte equality, not an SNR threshold, is the gate.
+#[test]
+fn device_ispec_split_matches_the_single_workgroup_form_bit_for_bit() {
+    let Some(gpu) = gpu_or_skip() else {
+        return;
+    };
+    let config = HtdemucsConfig::default();
+    let spec = DemucsSpec::new(&config).unwrap();
+    let nfft = config.nfft;
+    let bins = nfft / 2;
+    let hop = config.hop_length();
+    // Long enough that the frame count exceeds one workgroup's grid slice.
+    let length = hop * 64;
+    let frames = spec.frames_for(length);
+    let batch = 1usize;
+    let sources = 4usize;
+    let packed = sources * 4;
+
+    let data = fill(batch * packed * bins * frames, 19);
+    let packed_spec = Array4::from_shape_vec((batch, packed, bins, frames), data).unwrap();
+
+    let kernels = Kernels::new(&gpu).unwrap();
+    let mut arena = Arena::new(&gpu, 256 << 20);
+    let mut recorder = Recorder::new(&gpu);
+    let window = hann_window(nfft);
+    let win = arena.upload(&gpu, &[nfft], &window, "win").unwrap();
+    let spec_dev = arena
+        .upload(
+            &gpu,
+            packed_spec.shape(),
+            packed_spec.as_slice().unwrap(),
+            "spec",
+        )
+        .unwrap();
+    let plain = arena
+        .tensor(&gpu, &[batch, sources * 2, length], "wave-plain")
+        .unwrap();
+    let split = arena
+        .tensor(&gpu, &[batch, sources * 2, length], "wave-split")
+        .unwrap();
+    for (out, split_path) in [(&plain, false), (&split, true)] {
+        kernels
+            .ispec_cac_into_with(
+                &gpu,
+                &mut arena,
+                &mut recorder,
+                &spec_dev,
+                &win,
+                out,
+                batch,
+                sources,
+                frames,
+                bins,
+                length,
+                split_path,
+            )
+            .unwrap();
+    }
+    recorder.submit(&gpu).unwrap();
+    let read = |tensor: &demucs_core::gpu::arena::DevTensor| {
+        gpu.readback(&tensor.buffer, (tensor.len() * 4) as u64).unwrap()
+    };
+    let a = read(&plain);
+    let b = read(&split);
+    assert_eq!(a.len(), b.len());
+    if let Some((i, (x, y))) = a
+        .iter()
+        .zip(&b)
+        .enumerate()
+        .find(|(_, (x, y))| x != y)
+    {
+        panic!("split differs at byte {i}: {x} vs {y}");
+    }
+    println!("split ispec == single-workgroup ispec on {frames} frames");
+}

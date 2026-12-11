@@ -454,6 +454,11 @@ pub struct Kernels {
     flash_attention: wgpu::ComputePipeline,
     /// 4096-point inverse real FFT, one workgroup per spectrogram frame.
     istft_irfft4096: wgpu::ComputePipeline,
+    /// The split IRFFT: two 2048-point half transforms (16 KiB of shared
+    /// memory each) and the stage-11 finish that recombines them. It is the
+    /// default form; `DEMUCS_ISTFT_SINGLE=1` selects the 32 KiB path.
+    istft_irfft4096_half: wgpu::ComputePipeline,
+    istft_irfft4096_finish: wgpu::ComputePipeline,
     /// Overlap-add of those frames onto the waveform, with the Hann envelope.
     istft_ola: wgpu::ComputePipeline,
     /// Per-batch scalar affine, the epilogue's denormalise.
@@ -547,6 +552,8 @@ impl Kernels {
             PipeJob::new("softmax_stats_tree", shaders::softmax_stats_tree(), "softmax_stats_tree"),
             PipeJob::new("flash_attention", shaders::flash_attention(), "flash_attention"),
             PipeJob::new("istft_irfft4096", shaders::istft_irfft4096(), "istft_irfft4096"),
+            PipeJob::new("istft_irfft4096_half", shaders::istft_irfft4096_half(), "istft_irfft4096_half"),
+            PipeJob::new("istft_irfft4096_finish", shaders::istft_irfft4096_finish(), "istft_irfft4096_finish"),
             PipeJob::new("istft_ola", shaders::istft_ola(), "istft_ola"),
             PipeJob::new("batch_affine_in_place", shaders::batch_affine_in_place(), "batch_affine_in_place"),
             PipeJob::new("stft_rfft4096", shaders::stft_rfft4096(), "stft_rfft4096"),
@@ -631,6 +638,8 @@ impl Kernels {
             softmax_stats_tree: take("softmax_stats_tree")?,
             flash_attention: take("flash_attention")?,
             istft_irfft4096: take("istft_irfft4096")?,
+            istft_irfft4096_half: take("istft_irfft4096_half")?,
+            istft_irfft4096_finish: take("istft_irfft4096_finish")?,
             istft_ola: take("istft_ola")?,
             batch_affine_in_place: take("batch_affine_in_place")?,
             stft_rfft4096: take("stft_rfft4096")?,
@@ -3979,6 +3988,33 @@ impl Kernels {
         bins: usize,
         length: usize,
     ) -> Result<()> {
+        // The split is the default: it holds exactly the same butterflies and
+        // is 44 ms cheaper on the M4 (820 vs 864 ms per 7.8 s chunk). The
+        // single-workgroup form stays reachable for A/B and as an escape.
+        let split = std::env::var_os("DEMUCS_ISTFT_SINGLE").is_none();
+        self.ispec_cac_into_with(
+            gpu, arena, recorder, spec, window, out, batch, sources, frames, bins, length, split,
+        )
+    }
+
+    /// [`Self::ispec_cac_into`] with the two-workgroup path selectable, so a
+    /// test can compare both forms in one run without the environment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ispec_cac_into_with(
+        &self,
+        gpu: &Gpu,
+        arena: &mut Arena,
+        recorder: &mut Recorder,
+        spec: &DevTensor,
+        window: &DevTensor,
+        out: &DevTensor,
+        batch: usize,
+        sources: usize,
+        frames: usize,
+        bins: usize,
+        length: usize,
+        split: bool,
+    ) -> Result<()> {
         const NFFT: usize = 4096;
         if window.len() < NFFT {
             return Err(Error::Shape("istft window is shorter than nfft=4096".into()));
@@ -4017,23 +4053,65 @@ impl Kernels {
             arena,
             [frames as u32, bins as u32, packed as u32, batch as u32],
         )?;
-        let irfft_group = bind_group(
-            gpu,
-            "istft_irfft4096",
-            &self.istft_irfft4096.get_bind_group_layout(0),
-            &[
-                (&spec.buffer, spec.offset, (spec.len() * 4) as u64),
-                (&window.buffer, window.offset, (NFFT * 4) as u64),
-                (&frame_buf.buffer, frame_buf.offset, (frame_buf.len() * 4) as u64),
-                (&irfft_params.buffer, irfft_params.offset, 16),
-            ],
-        );
-        recorder.dispatch(
-            "istft_irfft4096",
-            &self.istft_irfft4096,
-            &irfft_group,
-            (frames.max(1) as u32, rows.max(1) as u32, 1),
-        );
+        if split {
+            // Two 2048-point halves in 16 KiB of shared memory each. Their
+            // stage 0..10 butterflies are the 4096-point kernel's butterflies
+            // restricted to one half, in the same order, so the exchange
+            // through `half_buf` only replaces the shared array the single
+            // workgroup held; the finish dispatch runs the original stage 11.
+            let half_buf = arena.tensor(gpu, &[rows, frames, 2 * NFFT], "istft.half")?;
+            let half_group = bind_group(
+                gpu,
+                "istft_irfft4096_half",
+                &self.istft_irfft4096_half.get_bind_group_layout(0),
+                &[
+                    (&spec.buffer, spec.offset, (spec.len() * 4) as u64),
+                    (&half_buf.buffer, half_buf.offset, (half_buf.len() * 4) as u64),
+                    (&irfft_params.buffer, irfft_params.offset, 16),
+                ],
+            );
+            recorder.dispatch(
+                "istft_irfft4096_half",
+                &self.istft_irfft4096_half,
+                &half_group,
+                (frames.max(1) as u32, rows.max(1) as u32, 2),
+            );
+            let finish_group = bind_group(
+                gpu,
+                "istft_irfft4096_finish",
+                &self.istft_irfft4096_finish.get_bind_group_layout(0),
+                &[
+                    (&half_buf.buffer, half_buf.offset, (half_buf.len() * 4) as u64),
+                    (&window.buffer, window.offset, (NFFT * 4) as u64),
+                    (&frame_buf.buffer, frame_buf.offset, (frame_buf.len() * 4) as u64),
+                    (&irfft_params.buffer, irfft_params.offset, 16),
+                ],
+            );
+            recorder.dispatch(
+                "istft_irfft4096_finish",
+                &self.istft_irfft4096_finish,
+                &finish_group,
+                (frames.max(1) as u32, rows.max(1) as u32, 1),
+            );
+        } else {
+            let irfft_group = bind_group(
+                gpu,
+                "istft_irfft4096",
+                &self.istft_irfft4096.get_bind_group_layout(0),
+                &[
+                    (&spec.buffer, spec.offset, (spec.len() * 4) as u64),
+                    (&window.buffer, window.offset, (NFFT * 4) as u64),
+                    (&frame_buf.buffer, frame_buf.offset, (frame_buf.len() * 4) as u64),
+                    (&irfft_params.buffer, irfft_params.offset, 16),
+                ],
+            );
+            recorder.dispatch(
+                "istft_irfft4096",
+                &self.istft_irfft4096,
+                &irfft_group,
+                (frames.max(1) as u32, rows.max(1) as u32, 1),
+            );
+        }
 
         let ola_gd = self.params(
             gpu,

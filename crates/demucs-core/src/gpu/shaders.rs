@@ -4217,20 +4217,24 @@ fn heads_permute(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocatio
 /// 4096-point real inverse FFT, one workgroup per frame, bit-identical to the
 /// host association.
 ///
-/// On an M4 this dispatch is **77 ms** of an 850 ms 7.8 s chunk, and it is at
-/// its order-preserving limit. Replaying it twice costs +77 ms, but the work
-/// inside does not move the clock: replacing the integer divides with shifts,
-/// the per-butterfly `cos`/`sin` with constants, the strided spectrum reads
-/// with contiguous ones, or removing the barriers each left the chunk within
-/// 2 ms, and a scalar SoA shared layout was 13 ms slower. The one lever that
-/// does move it is the footprint: a 16 KiB shared array fits two workgroups
-/// per core and is 52 ms faster, but a 4096-point FFT needs 32 KiB and
-/// halving it changes the summation order (as do radix-4, Stockham and the
-/// split-FFT forms), so the kernel stays.
+/// This 32 KiB form is now the escape path (`DEMUCS_ISTFT_SINGLE=1`); the
+/// default is [`istft_irfft4096_half`] + [`istft_irfft4096_finish`], which
+/// keeps the same summation order and splits the network across two
+/// workgroups. Stages 0..10 of the decimation-in-time network never cross the
+/// shared array's halves, so they are exactly the even/odd 2048-point
+/// sub-FFTs; each half needs only 16 KiB, and two of them fit per core where
+/// the 32 KiB form allows one. The finish dispatch runs the untouched stage
+/// 11 on the exchanged halves. Measured **820 vs 864 ms** per 7.8 s chunk on
+/// the M4 (three interleaved pairs) with byte-identical stems.
+///
+/// Every in-kernel lever on this 32 KiB form was neutral within 2 ms: integer
+/// shifts instead of divides, constant twiddles, contiguous spectrum reads,
+/// no barriers, 256 vs 512 threads; a scalar SoA shared layout was 13 ms
+/// slower. The footprint was the one real lever, and the split releases it
+/// without changing the association.
 ///
 /// (`demucs profile`'s `ispec.ifft` line times the **host** STFT, not this
-/// kernel; the iSTFT price above comes from the `DEMUCS_ISTFT_SKIP` ablation
-/// on `demucs bench`.)
+/// kernel.)
 pub fn istft_irfft4096() -> String {
     r#"
 @group(0) @binding(0) var<storage, read> X: array<f32>;
@@ -4312,6 +4316,158 @@ fn istft_irfft4096(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocat
     for (var p = 0u; p < PER; p++) {
         let i = lid.x + p * THREADS;
         Out[dst + i] = sm[i].x * Win[i] * inv;
+    }
+}
+"#
+    .to_string()
+}
+
+/// First half of a two-workgroup 4096-point IRFFT (see
+/// [`istft_irfft4096_finish`]).
+///
+/// The 12-stage decimation-in-time network splits on its last stage: stages
+/// 0..10 never mix shared indices below and above 2048, so they are exactly a
+/// pair of 2048-point FFTs — one on the even input samples, one on the odd.
+/// Sharing the 4096-point transform's index halves therefore *is* the even/odd
+/// split, and each half does the same butterflies in the same order as the
+/// 4096-point kernel did. Workgroup z picks the half; a half needs only 2048
+/// `vec2` (16 KiB), which fits two workgroups per core on the M4 where the
+/// 32 KiB single-workgroup form is limited to one.
+///
+/// The two halves exchange their 2048 results through `Half`; the finish
+/// dispatch performs the untouched stage 11. Each half writes its values at
+/// the same index the 32 KiB kernel would have, so the finish reads exactly
+/// the operands stage 11 read there.
+pub fn istft_irfft4096_half() -> String {
+    r#"
+@group(0) @binding(0) var<storage, read> X: array<f32>;
+@group(0) @binding(1) var<storage, read_write> Half: array<vec2<f32>>;
+@group(0) @binding(2) var<uniform> gd: vec4<u32>;  // frames, bins, packed, batch
+
+const N: u32 = 4096u;
+const HALF_N: u32 = 2048u;
+const BITS: u32 = 11u;
+const THREADS: u32 = 256u;
+const PI2: f32 = 6.283185307179586;
+
+var<workgroup> sm: array<vec2<f32>, 2048>;
+
+fn bitrev11(x: u32) -> u32 {
+    return reverseBits(x) >> (32u - BITS);
+}
+
+@compute @workgroup_size(256)
+fn istft_irfft4096_half(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let frames = gd.x;
+    let bins = gd.y;
+    let packed = gd.z;
+    let frame = wid.x;
+    let row = wid.y;
+    let half = wid.z;
+    if (frame >= frames) { return; }
+
+    let packed_out = packed / 2u;
+    let b = row / packed_out;
+    let co = row % packed_out;
+    let cpack = co * 2u;
+    let spec_base = (b * packed + cpack) * bins * frames + frame;
+    let spec_im = spec_base + bins * frames;
+
+    // Entry k = 2*t + half lands at bitrev12(k), which is bitrev11(t) inside
+    // this half (bitrev12(2t) < 2048, bitrev12(2t+1) = 2048 + bitrev11(t)).
+    for (var p = 0u; p < 8u; p++) {
+        let t = lid.x + p * THREADS;
+        let k = t * 2u + half;
+        var z = vec2<f32>(0.0, 0.0);
+        if (k == 0u) {
+            z = vec2(X[spec_base], X[spec_im]);
+        } else if (k < bins) {
+            let re = X[spec_base + k * frames];
+            let im = X[spec_im + k * frames];
+            z = vec2(re, im);
+        } else if (k > bins) {
+            let m = N - k;
+            let re = X[spec_base + m * frames];
+            let im = X[spec_im + m * frames];
+            z = vec2(re, -im);
+        }
+        sm[bitrev11(t)] = z;
+    }
+    workgroupBarrier();
+
+    for (var stage = 0u; stage < BITS; stage++) {
+        let m = 1u << (stage + 1u);
+        let mh = m >> 1u;
+        workgroupBarrier();
+        for (var p = 0u; p < 4u; p++) {
+            let bfly = lid.x + p * THREADS;
+            let j = bfly % mh;
+            let grp = bfly / mh;
+            let idx = grp * m + j;
+            let pair = idx + mh;
+            let a = sm[idx];
+            let bval = sm[pair];
+            let angle = PI2 * f32(j) / f32(m);
+            let wr = cos(angle);
+            let wi = sin(angle);
+            let t = vec2(bval.x * wr - bval.y * wi, bval.x * wi + bval.y * wr);
+            sm[idx] = a + t;
+            sm[pair] = a - t;
+        }
+    }
+    workgroupBarrier();
+
+    let dst = (row * frames + frame) * N + half * HALF_N;
+    for (var p = 0u; p < 8u; p++) {
+        let i = lid.x + p * THREADS;
+        Half[dst + i] = sm[i];
+    }
+}
+"#
+    .to_string()
+}
+
+/// Final stage of the split IRFFT: stage 11's butterfly, then the windowed
+/// store, both with the same association as [`istft_irfft4096`].
+///
+/// `Half` holds the two halves interleaved exactly as the 32 KiB kernel's
+/// shared array did — `[0, 2048)` the even-sample FFT, `[2048, 4096)` the odd
+/// one. The stage-11 operands and twiddle are therefore the same values, and
+/// the two outputs are written into the finished frame buffer. (The first
+/// half's imaginary part is never read by the store, but keeping the layout
+/// identical keeps the two paths easy to compare.)
+pub fn istft_irfft4096_finish() -> String {
+    r#"
+@group(0) @binding(0) var<storage, read> Half: array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read> Win: array<f32>;
+@group(0) @binding(2) var<storage, read_write> Frames: array<f32>;
+@group(0) @binding(3) var<uniform> gd: vec4<u32>;  // frames, bins, packed, batch
+
+const N: u32 = 4096u;
+const HALF_N: u32 = 2048u;
+const PI2: f32 = 6.283185307179586;
+
+@compute @workgroup_size(256)
+fn istft_irfft4096_finish(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let frames = gd.x;
+    let frame = wid.x;
+    let row = wid.y;
+    if (frame >= frames) { return; }
+
+    // The last stage pairs shared index j with j + 2048 under the full-size
+    // twiddle; both operands come from the halves the previous dispatch wrote.
+    let base = (row * frames + frame) * N;
+    let inv = 0.015625; // 1/sqrt(4096)
+    for (var p = 0u; p < 8u; p++) {
+        let j = lid.x + p * 256u;
+        let a = Half[base + j];
+        let bval = Half[base + HALF_N + j];
+        let angle = PI2 * f32(j) / f32(N);
+        let wr = cos(angle);
+        let wi = sin(angle);
+        let t = vec2(bval.x * wr - bval.y * wi, bval.x * wi + bval.y * wr);
+        Frames[base + j] = (a.x + t.x) * Win[j] * inv;
+        Frames[base + HALF_N + j] = (a.x - t.x) * Win[HALF_N + j] * inv;
     }
 }
 "#

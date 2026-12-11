@@ -101,6 +101,33 @@ The attention is already fused: `exp(scale*a - max)/sum` is folded into the AV
 product's A staging, so the 231 MB score matrix is read once instead of
 read-modify-written twice.
 
+## The iSTFT split (landed)
+
+The 4096-point inverse FFT used to run one workgroup per frame on 32 KiB of
+shared memory, which admits one workgroup per core, and cost 77 ms of the
+7.8 s chunk. The last stage of its decimation-in-time network is the only one
+that mixes shared indices below and above 2048: stages 0..10 are exactly two
+independent 2048-point transforms, one on the even input samples and one on
+the odd. Running them as two workgroups of 16 KiB shared memory each therefore
+executes **the same butterflies in the same order**, only with two workgroups
+per core instead of one. Their 2048 results are exchanged through a scratch
+buffer, and a second dispatch runs the untouched stage 11 (including the
+windowed store) on those operands. Every intermediate is the same floating
+point value the 32 KiB kernel computed.
+
+Measured on the M4, three interleaved pairs of `demucs bench` on a 7.8 s
+chunk:
+
+| | chunk forward |
+|---|---:|
+| single workgroup (32 KiB) | 863.0-864.4 ms |
+| split (2 x 16 KiB + finish) | 818.4-820.8 ms |
+
+**-44 ms (-5.1%)**. The four stems on the 15 s fixture stay byte-identical
+(`11b5735e / 4c35544c / f3262962 / 5ca9e50f`), and the `gpu_istft` test checks
+the split against the single-workgroup form byte for byte. The split is now
+the default; `DEMUCS_ISTFT_SINGLE=1` selects the old path for A/B.
+
 ## What is left
 
 The remaining wins need arithmetic changes, not scheduling:
