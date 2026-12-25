@@ -300,8 +300,13 @@ fn conv_transpose2d_matches_the_host_convolution() {
 
 /// `copy_pitched` on its own, since the conv-transpose above only shows that its
 /// margins cannot corrupt *that* op's output.
+///
+/// Since `e375c71` the kernel walks the whole destination and zero-fills the
+/// padding/margin cells (folding the time-encoder's `fill_zero` pass into this
+/// copy), so the entire destination is written: real columns come from `src`,
+/// everything else becomes 0.0 regardless of the sentinel it started with.
 #[test]
-fn copy_pitched_moves_rows_without_touching_the_margins() {
+fn copy_pitched_zeros_destination_margins() {
     let Some(gpu) = gpu_or_skip() else {
         return;
     };
@@ -347,23 +352,23 @@ fn copy_pitched_moves_rows_without_touching_the_margins() {
                 let want = if c < cols {
                     source_host[(b * rows + r) * src_pitch + c]
                 } else {
-                    -7.0
+                    0.0
                 };
                 if got != want {
                     mismatches += 1;
                 }
             }
         }
-        // The row margin inside each batch's block stays as it was.
+        // The row margin inside each batch's block is zero-filled too.
         for r in rows..dst_rows {
             for c in 0..dst_pitch {
-                if actual[(b * dst_rows + r) * dst_pitch + c] != -7.0 {
+                if actual[(b * dst_rows + r) * dst_pitch + c] != 0.0 {
                     mismatches += 1;
                 }
             }
         }
     }
-    assert_eq!(mismatches, 0, "copy_pitched must be exact and leave margins alone");
+    assert_eq!(mismatches, 0, "copy_pitched must copy rows and zero-fill margins");
 }
 
 /// `fill_zero`, which is the device-side clear every large scratch needs.
