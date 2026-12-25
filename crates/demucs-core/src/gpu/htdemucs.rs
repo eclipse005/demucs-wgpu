@@ -188,11 +188,11 @@ pub struct GpuWeights {
     unit: DevTensor,
     zero: DevTensor,
     transformer: GpuTransformer,
-    /// Channel up/downsamplers around the transformer.
-    up_freq: GpuConv,
-    up_time: GpuConv,
-    down_freq: GpuConv,
-    down_time: GpuConv,
+    /// Channel up/downsamplers around the transformer (`None` when `bottom_channels == 0`).
+    up_freq: Option<GpuConv>,
+    up_time: Option<GpuConv>,
+    down_freq: Option<GpuConv>,
+    down_time: Option<GpuConv>,
     decoder: Vec<GpuDec>,
     tdecoder: Vec<GpuDec>,
 }
@@ -200,7 +200,7 @@ pub struct GpuWeights {
 /// One decoder layer: skip-sum rewrite, DConv, transposed-conv upsample.
 struct GpuDec {
     rewrite: GpuConv,
-    dconv: GpuDConv,
+    dconv: Option<GpuDConv>,
     conv_tr: GpuConvT,
 }
 
@@ -566,26 +566,28 @@ impl GpuWeights {
         let transformer = upload_transformer(gpu, arena, host)?;
         // The channel samplers are 1x1 convs over the channel axis: (out, in)
         // weights applied as one GEMM over the flattened (in, positions) input.
-        let up_freq_w = {
-            let w3 = host.weights.channel_upsampler.weight_t.t().to_owned().insert_axis(ndarray::Axis(2));
-            ConvW { weight: w3.iter().copied().collect(), bias: host.weights.channel_upsampler.bias.as_ref().unwrap().to_vec(), shape: vec![512, 384, 1] }
-        };
-        let up_freq = upload_conv(gpu, arena, &up_freq_w, (1, 1), (0, 0), "up.freq")?;
-        let up_time_w = {
-            let w3 = host.weights.channel_upsampler_t.weight_t.t().to_owned().insert_axis(ndarray::Axis(2));
-            ConvW { weight: w3.iter().copied().collect(), bias: host.weights.channel_upsampler_t.bias.as_ref().unwrap().to_vec(), shape: vec![512, 384, 1] }
-        };
-        let up_time = upload_conv(gpu, arena, &up_time_w, (1, 1), (0, 0), "up.time")?;
-        let down_freq_w = {
-            let w3 = host.weights.channel_downsampler.weight_t.t().to_owned().insert_axis(ndarray::Axis(2));
-            ConvW { weight: w3.iter().copied().collect(), bias: host.weights.channel_downsampler.bias.as_ref().unwrap().to_vec(), shape: vec![384, 512, 1] }
-        };
-        let down_freq = upload_conv(gpu, arena, &down_freq_w, (1, 1), (0, 0), "down.freq")?;
-        let down_time_w = {
-            let w3 = host.weights.channel_downsampler_t.weight_t.t().to_owned().insert_axis(ndarray::Axis(2));
-            ConvW { weight: w3.iter().copied().collect(), bias: host.weights.channel_downsampler_t.bias.as_ref().unwrap().to_vec(), shape: vec![384, 512, 1] }
-        };
-        let down_time = upload_conv(gpu, arena, &down_time_w, (1, 1), (0, 0), "down.time")?;
+        let pre = host.arch.pre_transformer_channels;
+        let xf = host.arch.transformer_channels;
+        let up_freq_w = host.weights.channel_upsampler.as_ref().map(|head| {
+            let w3 = head.weight_t.t().to_owned().insert_axis(ndarray::Axis(2));
+            ConvW { weight: w3.iter().copied().collect(), bias: head.bias.as_ref().unwrap().to_vec(), shape: vec![xf, pre, 1] }
+        });
+        let up_freq = up_freq_w.as_ref().map(|w| upload_conv(gpu, arena, w, (1, 1), (0, 0), "up.freq")).transpose()?;
+        let up_time_w = host.weights.channel_upsampler_t.as_ref().map(|head| {
+            let w3 = head.weight_t.t().to_owned().insert_axis(ndarray::Axis(2));
+            ConvW { weight: w3.iter().copied().collect(), bias: head.bias.as_ref().unwrap().to_vec(), shape: vec![xf, pre, 1] }
+        });
+        let up_time = up_time_w.as_ref().map(|w| upload_conv(gpu, arena, w, (1, 1), (0, 0), "up.time")).transpose()?;
+        let down_freq_w = host.weights.channel_downsampler.as_ref().map(|head| {
+            let w3 = head.weight_t.t().to_owned().insert_axis(ndarray::Axis(2));
+            ConvW { weight: w3.iter().copied().collect(), bias: head.bias.as_ref().unwrap().to_vec(), shape: vec![pre, xf, 1] }
+        });
+        let down_freq = down_freq_w.as_ref().map(|w| upload_conv(gpu, arena, w, (1, 1), (0, 0), "down.freq")).transpose()?;
+        let down_time_w = host.weights.channel_downsampler_t.as_ref().map(|head| {
+            let w3 = head.weight_t.t().to_owned().insert_axis(ndarray::Axis(2));
+            ConvW { weight: w3.iter().copied().collect(), bias: head.bias.as_ref().unwrap().to_vec(), shape: vec![pre, xf, 1] }
+        });
+        let down_time = down_time_w.as_ref().map(|w| upload_conv(gpu, arena, w, (1, 1), (0, 0), "down.time")).transpose()?;
 
         // Decoder layers. The freq branch's rewrite is a (3, 3) conv with pad
         // 1; the time branch's is a width-3 conv1d with pad 1 (as (1, 3)).
@@ -614,7 +616,9 @@ impl GpuWeights {
                 };
                 Ok(GpuDec {
                     rewrite,
-                    dconv: upload_dconv(gpu, arena, &layer.dconv, "dec.dconv")?,
+                    dconv: layer.dconv.as_ref()
+                        .map(|d| upload_dconv(gpu, arena, d, "dec.dconv"))
+                        .transpose()?,
                     conv_tr,
                 })
             })
@@ -628,7 +632,9 @@ impl GpuWeights {
                 let k = layer.rewrite.shape[2];
                 Ok(GpuDec {
                     rewrite: upload_conv(gpu, arena, &layer.rewrite, (1, 1), (0, k / 2), "tdec.rewrite")?,
-                    dconv: upload_dconv(gpu, arena, &layer.dconv, "tdec.dconv")?,
+                    dconv: layer.dconv.as_ref()
+                        .map(|d| upload_dconv(gpu, arena, d, "tdec.dconv"))
+                        .transpose()?,
                     conv_tr: upload_conv_tr(gpu, arena, &layer.conv_tr, (1, stride), "tdec.conv_tr")?,
                 })
             })
@@ -797,12 +803,16 @@ fn decoder_scratch_elems(
     let depth = decoder.len();
     for (index, (layer, layer_t)) in decoder.iter().zip(tdecoder.iter()).enumerate() {
         max_elems = max_elems.max(conv_plane_elems(batch, f, t, &layer.rewrite));
-        max_elems = max_elems.max(dconv_plane_elems(batch * f, t, &layer.dconv));
+        max_elems = max_elems.max(
+            layer.dconv.as_ref().map_or(0, |d| dconv_plane_elems(batch * f, t, d))
+        );
         let kh = layer.conv_tr.kernel.0;
         let out_f = (f - 1) * stride + kh;
         f = out_f - 2 * (kh / 4);
         max_elems = max_elems.max(conv_plane_elems(batch, 1, samples, &layer_t.rewrite));
-        max_elems = max_elems.max(dconv_plane_elems(batch, samples, &layer_t.dconv));
+        max_elems = max_elems.max(
+            layer_t.dconv.as_ref().map_or(0, |d| dconv_plane_elems(batch, samples, d))
+        );
         samples = lengths_t
             .get(depth - 1 - index)
             .copied()
@@ -1525,13 +1535,14 @@ impl GpuHtdemucsRunner {
                 return Ok((cached.spec.clone(), cached.time.clone()));
             }
         }
+        let dim = self.config.transformer_channels();
         let spec = two_dimensional_positions(
-            512,
+            dim,
             freqs,
             frames,
             self.config.t_max_period as f32,
         );
-        let time = one_dimensional_positions(time_samples, 512, self.config.t_max_period as f32);
+        let time = one_dimensional_positions(time_samples, dim, self.config.t_max_period as f32);
         let mut arena = self.work.borrow_mut();
         let spec = arena.upload_dedicated(
             &self.gpu,
@@ -1727,27 +1738,40 @@ impl GpuHtdemucsRunner {
             eprintln!("[shapes] freq_dims={freq_dims:?} batch={batch} time_samples={time_samples} freq_flat={freq_flat}");
         }
 
-        // Stage 1: channel upsamplers.
+        let pre = self.config.pre_transformer_channels();
+        let xf = self.config.transformer_channels();
+        // Stage 1: channel upsamplers (absent when `bottom_channels == 0`).
         let (freq_up, time_up) = {
-            let arena = &mut *self.work.borrow_mut();
-            let gpu = &self.gpu;
-            let freq_up_in = stack.freq_enc.with_shape(vec![batch, 384, 1, freq_flat])?;
-            let freq_up_out = arena.tensor(gpu, &[batch, 512, 1, freq_flat], "xt.up.freq")?;
-            let mut su = arena.alloc(gpu, (batch * 384 * pad_ceil(freq_flat, BN_C) * 4) as u64, "scratch.uf")?;
-            conv_stage(&self.kernels, gpu, arena, recorder, &mut su, &freq_up_in, &self.weights.up_freq, &freq_up_out)?;
-            let time_up_in = stack.time_enc.with_shape(vec![batch, 384, 1, time_samples])?;
-            let time_up_out = arena.tensor(gpu, &[batch, 512, 1, time_samples], "xt.up.time")?;
-            let mut st = arena.alloc(gpu, (batch * 384 * pad_ceil(time_samples, BN_C) * 4) as u64, "scratch.ut")?;
-            conv_stage(&self.kernels, gpu, arena, recorder, &mut st, &time_up_in, &self.weights.up_time, &time_up_out)?;
-            (
-                freq_up_out.with_shape(vec![batch, 512, freq_dims[2], freq_dims[3]])?,
-                time_up_out.with_shape(vec![batch, 512, time_samples])?,
-            )
+            match (&self.weights.up_freq, &self.weights.up_time) {
+                (Some(up_freq_w), Some(up_time_w)) => {
+                    let arena = &mut *self.work.borrow_mut();
+                    let gpu = &self.gpu;
+                    let freq_up_in = stack.freq_enc.with_shape(vec![batch, pre, 1, freq_flat])?;
+                    let freq_up_out = arena.tensor(gpu, &[batch, xf, 1, freq_flat], "xt.up.freq")?;
+                    let mut su = arena.alloc(gpu, (batch * pre * pad_ceil(freq_flat, BN_C) * 4) as u64, "scratch.uf")?;
+                    conv_stage(&self.kernels, gpu, arena, recorder, &mut su, &freq_up_in, up_freq_w, &freq_up_out)?;
+                    let time_up_in = stack.time_enc.with_shape(vec![batch, pre, 1, time_samples])?;
+                    let time_up_out = arena.tensor(gpu, &[batch, xf, 1, time_samples], "xt.up.time")?;
+                    let mut st = arena.alloc(gpu, (batch * pre * pad_ceil(time_samples, BN_C) * 4) as u64, "scratch.ut")?;
+                    conv_stage(&self.kernels, gpu, arena, recorder, &mut st, &time_up_in, up_time_w, &time_up_out)?;
+                    (
+                        freq_up_out.with_shape(vec![batch, xf, freq_dims[2], freq_dims[3]])?,
+                        time_up_out.with_shape(vec![batch, xf, time_samples])?,
+                    )
+                }
+                (None, None) => (
+                    stack.freq_enc.clone(),
+                    stack.time_enc.clone(),
+                ),
+                _ => return Err(Error::Shape("channel upsampler config mismatch".into())),
+            }
         }; // arena borrow dropped
 
         // Pos embeddings. The device's two-step transpose produces t-major
         // tokens matching the reference's layout.
         let (pos_spec, pos_time) = self.pos_embeddings(freq_dims[2], freq_dims[3], time_samples)?;
+
+
 
         // Stage 2: the cross-transformer.
         let (spec_out, time_out) = {
@@ -1755,22 +1779,28 @@ impl GpuHtdemucsRunner {
             self.forward_transformer(arena, &freq_up, &time_up, &pos_spec, &pos_time, recorder, trace)?
         };
 
-        // Stage 3: channel downsamplers.
+        // Stage 3: channel downsamplers (absent when `bottom_channels == 0`).
         let (freq_dec_in_dev, time_dec_in_dev) = {
-            let arena = &mut *self.work.borrow_mut();
-            let gpu = &self.gpu;
-            let spec_down_in = spec_out.with_shape(vec![batch, 512, 1, freq_flat])?;
-            let spec_down_out = arena.tensor(gpu, &[batch, 384, 1, freq_flat], "xt.down.freq")?;
-            let mut sd = arena.alloc(gpu, (batch * 512 * pad_ceil(freq_flat, BN_C) * 4) as u64, "scratch.df")?;
-            conv_stage(&self.kernels, gpu, arena, recorder, &mut sd, &spec_down_in, &self.weights.down_freq, &spec_down_out)?;
-            let time_down_in = time_out.with_shape(vec![batch, 512, 1, time_samples])?;
-            let time_down_out = arena.tensor(gpu, &[batch, 384, 1, time_samples], "xt.down.time")?;
-            let mut st = arena.alloc(gpu, (batch * 512 * pad_ceil(time_samples, BN_C) * 4) as u64, "scratch.dt")?;
-            conv_stage(&self.kernels, gpu, arena, recorder, &mut st, &time_down_in, &self.weights.down_time, &time_down_out)?;
-            (
-                spec_down_out.with_shape(vec![batch, 384, freq_dims[2], freq_dims[3]])?,
-                time_down_out.with_shape(vec![batch, 384, time_samples])?,
-            )
+            match (&self.weights.down_freq, &self.weights.down_time) {
+                (Some(down_freq_w), Some(down_time_w)) => {
+                    let arena = &mut *self.work.borrow_mut();
+                    let gpu = &self.gpu;
+                    let spec_down_in = spec_out.with_shape(vec![batch, xf, 1, freq_flat])?;
+                    let spec_down_out = arena.tensor(gpu, &[batch, pre, 1, freq_flat], "xt.down.freq")?;
+                    let mut sd = arena.alloc(gpu, (batch * xf * pad_ceil(freq_flat, BN_C) * 4) as u64, "scratch.df")?;
+                    conv_stage(&self.kernels, gpu, arena, recorder, &mut sd, &spec_down_in, down_freq_w, &spec_down_out)?;
+                    let time_down_in = time_out.with_shape(vec![batch, xf, 1, time_samples])?;
+                    let time_down_out = arena.tensor(gpu, &[batch, pre, 1, time_samples], "xt.down.time")?;
+                    let mut st = arena.alloc(gpu, (batch * xf * pad_ceil(time_samples, BN_C) * 4) as u64, "scratch.dt")?;
+                    conv_stage(&self.kernels, gpu, arena, recorder, &mut st, &time_down_in, down_time_w, &time_down_out)?;
+                    (
+                        spec_down_out.with_shape(vec![batch, pre, freq_dims[2], freq_dims[3]])?,
+                        time_down_out.with_shape(vec![batch, pre, time_samples])?,
+                    )
+                }
+                (None, None) => (spec_out, time_out),
+                _ => return Err(Error::Shape("channel downsampler config mismatch".into())),
+            }
         };
         Ok((freq_dec_in_dev, time_dec_in_dev, stack))
     }
@@ -1838,11 +1868,14 @@ impl GpuHtdemucsRunner {
             let freq = gated.with_shape(vec![batch, c2, f, t])?;
             let permuted = arena.tensor(gpu, &[batch * f, c2, t], &format!("decoder.{index}.perm"))?;
             channels_to_leading_freq(kernels, gpu, arena, &mut recorder, &freq, &permuted)?;
-            let branched = dconv_stage(
-                kernels, gpu, arena, &mut recorder, &mut scratch, &permuted,
-                &layer.dconv, batch * f, t, trace,
-            )?;
-            if trace.wants(&format!("decoder.{index}.dconv")) {
+            let branched = match &layer.dconv {
+                Some(dconv) => dconv_stage(
+                    kernels, gpu, arena, &mut recorder, &mut scratch, &permuted,
+                    dconv, batch * f, t, trace,
+                )?,
+                None => permuted,
+            };
+            if layer.dconv.is_some() && trace.wants(&format!("decoder.{index}.dconv")) {
                 record_tensor(gpu, &mut recorder, &branched, &format!("decoder.{index}.dconv"), trace)?;
             }
             let back = arena.tensor(gpu, &[batch, c2, f, t], &format!("decoder.{index}.unperm"))?;
@@ -1902,10 +1935,13 @@ impl GpuHtdemucsRunner {
                 gpu, arena, &mut recorder, &rewritten_t, batch, c2t * samples,
             )?;
             let freq_t = gated_t.with_shape(vec![batch, c2t, samples])?;
-            let pre_t = dconv_stage(
-                kernels, gpu, arena, &mut recorder, &mut scratch, &freq_t,
-                &layer_t.dconv, batch, samples, trace,
-            )?;
+            let pre_t = match &layer_t.dconv {
+                Some(dconv) => dconv_stage(
+                    kernels, gpu, arena, &mut recorder, &mut scratch, &freq_t,
+                    dconv, batch, samples, trace,
+                )?,
+                None => freq_t,
+            };
 
             let (ic_t, oc_t, kw_t) = (
                 layer_t.conv_tr.in_channels, layer_t.conv_tr.out_channels, layer_t.conv_tr.kernel.1,
@@ -2058,12 +2094,14 @@ impl GpuHtdemucsRunner {
         let audio_channels = time_out.shape[1] / sources;
         {
             let arena = &mut *self.work.borrow_mut();
+
             self.kernels.batch_affine_in_place(
                 gpu, arena, &mut recorder, &freq_out, &std, &mean, freq_out.len() / batch,
             )?;
             self.kernels.batch_affine_in_place(
                 gpu, arena, &mut recorder, &time_out, &std_t, &mean_t, time_out.len() / batch,
             )?;
+
             let wave_spec = arena.tensor(
                 gpu,
                 &[batch, sources * audio_channels, length],
@@ -2400,7 +2438,7 @@ impl GpuHtdemucsRunner {
     /// already `(x - mean) / (1e-5 + std)` normalised. `wave` is
     /// `(batch, 2, samples)`, the waveform branch's normalised input. The
     /// outputs are the two tensors the host transformer would consume:
-    /// `(batch, 384, 8, frames)` and `(batch, 384, time)`.
+    /// `(batch, transformer_channels, 8, frames)` and `(batch, transformer_channels, time)`.
     ///
     /// `batch` segments of the same shape ride through one pass: every op here
     /// is per-segment independent, so the results are the segment-wise ones.

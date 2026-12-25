@@ -47,18 +47,24 @@ pub const HOP_LENGTH: usize = 1024;
 /// Training segment length in samples (= 39/5 * 44100).
 pub const TRAINING_LENGTH: usize = 343980;
 
-/// One of the four stems the HTDemucs family separates.
+/// One of the stems the HTDemucs family separates (four music stems plus the three cinematic DnR/CDX'23 stems).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StemId {
     Drums,
     Bass,
     Other,
     Vocals,
+    Music,
+    Sfx,
+    Speech,
 }
 
 impl StemId {
-    /// All four, in the order the model's config lists them.
-    pub const ALL: [StemId; 4] = [StemId::Drums, StemId::Bass, StemId::Other, StemId::Vocals];
+    /// The four music stems plus the three cinematic DnR stems.
+    pub const ALL: [StemId; 7] = [
+        StemId::Drums, StemId::Bass, StemId::Other, StemId::Vocals,
+        StemId::Music, StemId::Sfx, StemId::Speech,
+    ];
 
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -66,6 +72,9 @@ impl StemId {
             StemId::Bass => "bass",
             StemId::Other => "other",
             StemId::Vocals => "vocals",
+            StemId::Music => "music",
+            StemId::Sfx => "sfx",
+            StemId::Speech => "speech",
         }
     }
 
@@ -83,8 +92,11 @@ impl std::fmt::Display for StemId {
 /// Which model variant to load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelVariant {
-    /// The single `htdemucs` network (4 stems).
+    /// A single-network checkpoint file (`htdemucs` with 4 music stems; CDX'23
+    /// checkpoints are loaded either with `FourStem` or `Cdx23`).
     FourStem,
+    /// The CDX'23 cinematic 3-stem network (`music`, `sfx`, `speech`).
+    Cdx23,
     /// The `htdemucs_ft` bag: four fine-tuned networks, one per stem.
     FineTuned,
 }
@@ -112,6 +124,12 @@ impl ModelVariant {
                 bag: 1,
                 path_hint: "checkpoint file (.th or .safetensors)",
             },
+            ModelVariant::Cdx23 => &ModelInfo {
+                id: "cdx23",
+                sources: 3,
+                bag: 1,
+                path_hint: "checkpoint file (.th or .safetensors)",
+            },
             ModelVariant::FineTuned => &ModelInfo {
                 id: "htdemucs_ft",
                 sources: 4,
@@ -125,6 +143,7 @@ impl ModelVariant {
     pub fn from_name(name: &str) -> Option<ModelVariant> {
         match name {
             "htdemucs" => Some(ModelVariant::FourStem),
+            "cdx23" => Some(ModelVariant::Cdx23),
             "htdemucs_ft" => Some(ModelVariant::FineTuned),
             _ => None,
         }
@@ -168,7 +187,7 @@ impl Backend {
 /// Which stems to extract.
 #[derive(Debug, Clone)]
 pub enum StemSelection {
-    /// All four.
+    /// All stems produced by the loaded model.
     All,
     /// Only these — for the fine-tuned bag this also skips the networks that
     /// contribute nothing to the requested stems.
@@ -374,6 +393,8 @@ impl SegmentForward for BagCombineForward<'_> {
 pub struct Demucs {
     inner: Inner,
     backend_tag: String,
+    /// Variant this handle was loaded as.
+    variant: ModelVariant,
     /// Stems the caller asked for; what [`Demucs::separate`] returns.
     selection: StemSelection,
 }
@@ -387,23 +408,41 @@ enum Inner {
     Bag(Vec<(Engine, Vec<f32>)>),
 }
 
+fn validate_selection(sources: &[String], selection: &StemSelection) -> Result<()> {
+    if let StemSelection::Some(ids) = selection {
+        for id in ids {
+            if !sources.iter().any(|name| name == id.as_str()) {
+                return Err(Error::Config(format!(
+                    "requested stem `{id}` is not produced by this model (sources: {sources:?})"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Demucs {
     /// Loads a model from a checkpoint file (`.th` or `.safetensors`) for
-    /// [`ModelVariant::FourStem`], or from a HuggingFace snapshot directory for
-    /// [`ModelVariant::FineTuned`].
+    /// [`ModelVariant::FourStem`] / [`ModelVariant::Cdx23`], or from a HuggingFace
+    /// snapshot directory for [`ModelVariant::FineTuned`]. Requested stems in
+    /// [`StemSelection::Some`] are validated against the model's sources here.
     pub fn load(path: impl AsRef<Path>, opts: LoadOptions, backend: Backend) -> Result<Self> {
         let path = path.as_ref();
         match opts.variant {
-            ModelVariant::FourStem => {
+            ModelVariant::FourStem | ModelVariant::Cdx23 => {
                 let host = load_host(path)?;
+                validate_selection(&host.config.sources, &opts.stems)?;
                 let runner = make_runner(&host, &backend, path)?;
                 let tag = describe(&backend, runner.as_ref());
-                Ok(Self { inner: Inner::Single(Engine { host, runner }), backend_tag: tag, selection: opts.stems.clone() })
+                Ok(Self { inner: Inner::Single(Engine { host, runner }), backend_tag: tag, variant: opts.variant, selection: opts.stems })
             }
             ModelVariant::FineTuned => {
                 let bag = load_bag(path, &backend)?;
+                if let Some((engine, _)) = bag.first() {
+                    validate_selection(&engine.host.config.sources, &opts.stems)?;
+                }
                 let tag = describe(&backend, bag.first().and_then(|(engine, _)| engine.runner.as_ref()));
-                Ok(Self { inner: Inner::Bag(bag), backend_tag: tag, selection: opts.stems.clone() })
+                Ok(Self { inner: Inner::Bag(bag), backend_tag: tag, variant: opts.variant, selection: opts.stems })
             }
         }
     }
@@ -412,9 +451,10 @@ impl Demucs {
     pub fn from_bytes(bytes: &[u8], opts: LoadOptions, backend: Backend) -> Result<Self> {
         let loaded = crate::demucs::weights::load_weights_from_bytes(bytes, false)?;
         let host = host_from(loaded)?;
+        validate_selection(&host.config.sources, &opts.stems)?;
         let runner = make_runner(&host, &backend, Path::new("<bytes>"))?;
         let tag = describe(&backend, runner.as_ref());
-        Ok(Self { inner: Inner::Single(Engine { host, runner }), backend_tag: tag, selection: opts.stems.clone() })
+        Ok(Self { inner: Inner::Single(Engine { host, runner }), backend_tag: tag, variant: opts.variant, selection: opts.stems })
     }
 
     /// Separates a stereo track (`left`/`right` must have equal length) with the
@@ -824,10 +864,7 @@ impl Demucs {
 
     /// The variant this handle was loaded as.
     pub fn variant(&self) -> ModelVariant {
-        match &self.inner {
-            Inner::Single(_) => ModelVariant::FourStem,
-            Inner::Bag(_) => ModelVariant::FineTuned,
-        }
+        self.variant
     }
 
     /// The sample rate the handle expects (Hz). Feeding anything else to
@@ -1132,4 +1169,29 @@ fn parse_yaml_matrix(text: &str, key: &str) -> Result<Vec<Vec<f32>>> {
         return Ok(rows);
     }
     Err(Error::Shape(format!("htdemucs_ft.yaml has no `{key}:` block")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cinematic_stems_parse_and_roundtrip() {
+        for (name, id) in [("music", StemId::Music), ("sfx", StemId::Sfx), ("speech", StemId::Speech)] {
+            assert_eq!(StemId::parse(name), Some(id));
+            assert_eq!(id.as_str(), name);
+        }
+        assert_eq!(StemId::ALL.len(), 7);
+    }
+
+    #[test]
+    fn cdx23_variant_info_and_stem_validation() {
+        assert_eq!(ModelVariant::from_name("cdx23"), Some(ModelVariant::Cdx23));
+        assert_eq!(ModelVariant::Cdx23.info().sources, 3);
+        assert_eq!(ModelVariant::Cdx23.info().bag, 1);
+        let sources = vec!["music".to_string(), "sfx".to_string(), "speech".to_string()];
+        assert!(validate_selection(&sources, &StemSelection::All).is_ok());
+        assert!(validate_selection(&sources, &StemSelection::Some(vec![StemId::Speech])).is_ok());
+        assert!(validate_selection(&sources, &StemSelection::Some(vec![StemId::Vocals])).is_err());
+    }
 }

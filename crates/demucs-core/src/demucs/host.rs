@@ -327,15 +327,19 @@ impl Htdemucs {
                 .expect("reshape")
                 .to_owned();
             let _scope = profile::scope("channel_upsampler");
-            let up = linear_3d(&self.weights.channel_upsampler, &flat);
-            // The flat axis is `f * frames + t`, so split it back in that order.
-            x = up
-                .into_shape_with_order((batch, freqs, frames, self.config.bottom_channels))
-                .expect("reshape")
-                .permuted_axes([0, 3, 1, 2])
-                .as_standard_layout()
-                .to_owned();
-            xt = channel_mix(&self.weights.channel_upsampler_t, &xt)?;
+            if let Some(up) = &self.weights.channel_upsampler {
+                let up = linear_3d(up, &flat);
+                // The flat axis is `f * frames + t`, so split it back in that order.
+                x = up
+                    .into_shape_with_order((batch, freqs, frames, self.config.bottom_channels))
+                    .expect("reshape")
+                    .permuted_axes([0, 3, 1, 2])
+                    .as_standard_layout()
+                    .to_owned();
+            }
+            if let Some(up_t) = &self.weights.channel_upsampler_t {
+                xt = channel_mix(up_t, &xt)?;
+            }
         }
         if trace.wants("freq_emb") {
             // `ScaledEmbedding.forward(arange(freqs))` times `emb_scale`.
@@ -384,14 +388,18 @@ impl Htdemucs {
                 .expect("reshape")
                 .to_owned();
             let _scope = profile::scope("channel_downsampler");
-            let down = linear_3d(&self.weights.channel_downsampler, &flat);
-            x = down
-                .into_shape_with_order((batch, freqs, frames, pre_transformer))
-                .expect("reshape")
-                .permuted_axes([0, 3, 1, 2])
-                .as_standard_layout()
-                .to_owned();
-            xt = channel_mix(&self.weights.channel_downsampler_t, &xt)?;
+            if let Some(down) = &self.weights.channel_downsampler {
+                let down = linear_3d(down, &flat);
+                x = down
+                    .into_shape_with_order((batch, freqs, frames, pre_transformer))
+                    .expect("reshape")
+                    .permuted_axes([0, 3, 1, 2])
+                    .as_standard_layout()
+                    .to_owned();
+            }
+            if let Some(down_t) = &self.weights.channel_downsampler_t {
+                xt = channel_mix(down_t, &xt)?;
+            }
         }
         if trace.wants("channel_downsampler") {
             let flat = x
@@ -717,11 +725,14 @@ impl Htdemucs {
             let _scope = profile::scope("dec.permute.in");
             channels_to_leading_freq_into(&gated, &mut flat)?;
         }
-        flat = {
-            let _scope = profile::scope("dec.dconv");
-            dconv_forward(&layer.dconv, &flat)?
+        flat = match &layer.dconv {
+            Some(dconv) => {
+                let _scope = profile::scope("dec.dconv");
+                dconv_forward(dconv, &flat)?
+            }
+            None => flat,
         };
-        if trace.wants(&format!("{name}.dconv")) {
+        if layer.dconv.is_some() && trace.wants(&format!("{name}.dconv")) {
             trace.record(&format!("{name}.dconv"), flat.view().into_dyn());
         }
         let mut pre = uninit_array((batch, channels, freqs, frames));
@@ -792,11 +803,14 @@ impl Htdemucs {
             let _scope = profile::scope("t.glu");
             glu(&rewritten)?
         };
-        let pre = {
-            let _scope = profile::scope_index("dconv.decoder.time", index);
-            dconv_forward(&layer.dconv, &gated)?
+        let pre = match &layer.dconv {
+            Some(dconv) => {
+                let _scope = profile::scope_index("dconv.decoder.time", index);
+                dconv_forward(dconv, &gated)?
+            }
+            None => gated,
         };
-        if trace.wants(&format!("{name}.dconv")) {
+        if layer.dconv.is_some() && trace.wants(&format!("{name}.dconv")) {
             trace.record(&format!("{name}.dconv"), pre.view().into_dyn());
         }
 

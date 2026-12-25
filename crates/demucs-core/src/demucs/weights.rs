@@ -63,12 +63,13 @@ pub fn load_weights(path: impl AsRef<Path>) -> Result<LoadedWeights> {
         .to_ascii_lowercase();
     if extension == "th" || extension == "pth" || extension == "pt" {
         let checkpoint = Checkpoint::load(path)?;
-        // The `.th` package stores `kwargs` as pickled Python objects, which the
-        // pickle VM does not reconstruct; the two checkpoints in scope use the
-        // defaults verbatim.
+        let config = match &checkpoint.kwargs {
+            Some(kwargs) => HtdemucsConfig::from_python_kwargs(kwargs)?,
+            None => HtdemucsConfig::default(),
+        };
         Ok(LoadedWeights {
             checkpoint,
-            config: HtdemucsConfig::default(),
+            config,
             metadata: Default::default(),
         })
     } else {
@@ -143,7 +144,8 @@ pub struct EncLayerW {
 pub struct DecLayerW {
     pub conv_tr: ConvW,
     pub rewrite: ConvW,
-    pub dconv: DConvW,
+    /// `None` when `dconv_mode == 1` (decoder has no DConv branch).
+    pub dconv: Option<DConvW>,
 }
 
 /// One transformer encoder layer, classic or cross attention.
@@ -201,10 +203,10 @@ pub struct HtdemucsWeights {
     /// `ScaledEmbedding` weights already multiplied by `emb_scale`, as
     /// `ScaledEmbedding.forward` does: `(freqs, channels)`.
     pub freq_emb: Array2<f32>,
-    pub channel_upsampler: Linear,
-    pub channel_upsampler_t: Linear,
-    pub channel_downsampler: Linear,
-    pub channel_downsampler_t: Linear,
+    pub channel_upsampler: Option<Linear>,
+    pub channel_upsampler_t: Option<Linear>,
+    pub channel_downsampler: Option<Linear>,
+    pub channel_downsampler_t: Option<Linear>,
     pub transformer: CrossTransformerW,
 }
 
@@ -392,11 +394,16 @@ fn decoder_layer(
     channels: usize,
     compress: usize,
     depth: usize,
+    with_dconv: bool,
 ) -> Result<DecLayerW> {
     Ok(DecLayerW {
         conv_tr: conv(checkpoint, &format!("{prefix}.conv_tr"))?,
         rewrite: conv(checkpoint, &format!("{prefix}.rewrite"))?,
-        dconv: dconv(checkpoint, &format!("{prefix}.dconv"), channels, depth, compress)?,
+        dconv: if with_dconv {
+            Some(dconv(checkpoint, &format!("{prefix}.dconv"), channels, depth, compress)?)
+        } else {
+            None
+        },
     })
 }
 
@@ -479,8 +486,9 @@ impl HtdemucsWeights {
     pub fn load(checkpoint: &Checkpoint, config: &HtdemucsConfig) -> Result<Self> {
         let arch = HtdemucsArch::from_config(config)?;
         let depth = config.depth;
-        let compress = 8; // dconv_comp
+        let dconv_comp = 8;
         let dconv_depth = 2;
+        let decoder_dconv = config.dconv_mode == 3;
 
         let mut encoder = Vec::with_capacity(depth);
         let mut tencoder = Vec::with_capacity(depth);
@@ -491,7 +499,7 @@ impl HtdemucsWeights {
                 checkpoint,
                 &format!("encoder.{}", spec.index),
                 spec.chout,
-                compress,
+                dconv_comp,
                 dconv_depth,
             )?);
         }
@@ -500,7 +508,7 @@ impl HtdemucsWeights {
                 checkpoint,
                 &format!("tencoder.{}", spec.index),
                 spec.chout,
-                compress,
+                dconv_comp,
                 dconv_depth,
             )?);
         }
@@ -512,8 +520,9 @@ impl HtdemucsWeights {
                 checkpoint,
                 &format!("decoder.{}", depth - 1 - spec.index),
                 spec.chin,
-                compress,
+                dconv_comp,
                 dconv_depth,
+                decoder_dconv,
             )?);
         }
         for spec in &arch.tdecoder {
@@ -521,8 +530,9 @@ impl HtdemucsWeights {
                 checkpoint,
                 &format!("tdecoder.{}", depth - 1 - spec.index),
                 spec.chin,
-                compress,
+                dconv_comp,
                 dconv_depth,
+                decoder_dconv,
             )?);
         }
 
@@ -564,10 +574,18 @@ impl HtdemucsWeights {
             decoder,
             tdecoder,
             freq_emb,
-            channel_upsampler: conv_1x1_as_linear(checkpoint, "channel_upsampler")?,
-            channel_upsampler_t: conv_1x1_as_linear(checkpoint, "channel_upsampler_t")?,
-            channel_downsampler: conv_1x1_as_linear(checkpoint, "channel_downsampler")?,
-            channel_downsampler_t: conv_1x1_as_linear(checkpoint, "channel_downsampler_t")?,
+            channel_upsampler: (config.bottom_channels > 0)
+                .then(|| conv_1x1_as_linear(checkpoint, "channel_upsampler"))
+                .transpose()?,
+            channel_upsampler_t: (config.bottom_channels > 0)
+                .then(|| conv_1x1_as_linear(checkpoint, "channel_upsampler_t"))
+                .transpose()?,
+            channel_downsampler: (config.bottom_channels > 0)
+                .then(|| conv_1x1_as_linear(checkpoint, "channel_downsampler"))
+                .transpose()?,
+            channel_downsampler_t: (config.bottom_channels > 0)
+                .then(|| conv_1x1_as_linear(checkpoint, "channel_downsampler_t"))
+                .transpose()?,
             transformer: CrossTransformerW {
                 norm_in: layer_norm(checkpoint, "crosstransformer.norm_in")?,
                 norm_in_t: layer_norm(checkpoint, "crosstransformer.norm_in_t")?,
@@ -597,11 +615,16 @@ impl HtdemucsWeights {
             total += conv_count(&layer.conv) + conv_count(&layer.rewrite) + dconv_count(&layer.dconv);
         }
         for layer in self.decoder.iter().chain(&self.tdecoder) {
-            total += conv_count(&layer.conv_tr) + conv_count(&layer.rewrite) + dconv_count(&layer.dconv);
+            total += conv_count(&layer.conv_tr) + conv_count(&layer.rewrite);
+            if let Some(d) = &layer.dconv {
+                total += dconv_count(d);
+            }
         }
         total += self.freq_emb.len();
         for head in [&self.channel_upsampler, &self.channel_upsampler_t,
-                     &self.channel_downsampler, &self.channel_downsampler_t] {
+                     &self.channel_downsampler, &self.channel_downsampler_t]
+            .into_iter().flatten()
+        {
             total += head.weight_t.len() + head.bias.as_ref().map_or(0, |b| b.len());
         }
         total += self.transformer.norm_in.weight.len() + self.transformer.norm_in.bias.len();

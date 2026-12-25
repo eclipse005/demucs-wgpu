@@ -21,6 +21,7 @@ The goal is simple: separate a stereo mix into **drums / bass / other / vocals**
 * ⚡ CPU fallback
 * 📦 Offline local inference
 * 🎵 HTDemucs v4 (`htdemucs` / `htdemucs_ft`)
+* 🎬 Cinematic 3-stem support (CDX'23 checkpoint: `music` / `sfx` / `speech`, singing kept in `music`)
 * 🎤 Single-stem vocals mode for ASR pipelines
 * 📊 Per-chunk progress callbacks
 * 🧩 CLI + Rust library
@@ -65,6 +66,8 @@ The fine-tuned variant is a *bag* of four single-stem networks plus a weight mat
 
 For a vocals-only ASR consumer, the bag can be skipped entirely: the bag's vocals lane is bit-for-bit identical to the `04573f0d` shard run on its own (locked by a test), so shipping just that one shard as `ModelVariant::FourStem` gives the same output at roughly a quarter of the size. When the bag is loaded, `StemSelection::Some([...])` runs only the networks that feed the requested stems.
 
+The loader also supports the cinematic **CDX'23 Demucs4 HT** checkpoint (`ZFTurbo/MVSEP-CDX23-Cinematic-Sound-Demixing`, `.th` release asset, ~54 MB, 26.9M parameters). It separates a soundtrack into `music`, `sfx`, and `speech`: unlike music `vocals`, `music` can retain background singing while `speech` targets non-singing dialogue. Its config is read from the `.th` pickle `kwargs` (including `sources`, `segment` `Fraction`, `bottom_channels = 0`, and `dconv_mode = 1`), skipping channel samplers and decoder DConv accordingly. Pass the `.th` path to `--model <path>` on the CLI, or use `ModelVariant::Cdx23` and `StemId::{Music, Sfx, Speech}` in Rust (`Demucs::load` rejects `StemSelection::Some` entries the model does not produce). An optional GPU-vs-CPU parity test runs with `DEMUCS_CDX23_MODEL=<path-to-cdx23.th>` and skips when unset (`cargo test --release -p demucs-core --test cdx23_gpu_parity`).
+
 ### Quick Start
 
 ```powershell
@@ -73,6 +76,9 @@ demucs separate song.wav -o out --device vulkan --shifts 0 --stem vocals
 
 # the full four-stem fine-tuned bag
 demucs separate song.wav -o out --model htdemucs_ft --device auto
+
+# cinematic 3-stem separation (CDX'23 checkpoint path)
+demucs separate clip.wav -o out_cdx23 --model /path/to/cdx23.th --device auto --shifts 0
 ```
 
 ```text

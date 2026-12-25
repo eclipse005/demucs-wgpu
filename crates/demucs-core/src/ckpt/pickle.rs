@@ -447,6 +447,30 @@ impl<'a> Unpickler<'a> {
                     .cloned()
                     .ok_or_else(|| Error::Pickle("_rebuild_parameter without args".into()))
             }
+            ("fractions", "Fraction") => {
+                // `fractions.Fraction("217/25")` or `Fraction(217, 25)` in HTDemucs
+                // `.th` kwargs is a segment length; reduce it to the f64 it represents.
+                // Unknown reduction shapes stay opaque so metadata parsing never aborts
+                // a checkpoint load (the config falls back to its default segment).
+                let parse_ratio = |n: f64, d: f64| (d != 0.0).then_some(n / d).filter(|v| v.is_finite());
+                let value = match &items[..] {
+                    [Value::Str(text)] => {
+                        if let Some((num, den)) = text.split_once('/') {
+                            num.trim().parse::<f64>().ok().zip(den.trim().parse::<f64>().ok())
+                                .and_then(|(n, d)| parse_ratio(n, d))
+                        } else {
+                            text.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+                        }
+                    }
+                    [Value::Int(n), Value::Int(d)] => parse_ratio(*n as f64, *d as f64),
+                    [Value::Float(n), Value::Float(d)] => parse_ratio(*n, *d),
+                    _ => None,
+                };
+                Ok(match value {
+                    Some(v) => Value::Float(v),
+                    None => Value::Opaque("fractions.Fraction".into()),
+                })
+            }
             _ => Ok(Value::Opaque(format!("{module}.{name}"))),
         }
     }
@@ -632,6 +656,17 @@ fn decode_long(bytes: &[u8]) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reduces_fraction_segment_forms() {
+        let u = Unpickler::new(&[]);
+        let func = || Value::Global("fractions".into(), "Fraction".into());
+        let reduce = |args| u.reduce(func(), Value::Tuple(args)).unwrap();
+        assert!(matches!(reduce(vec![Value::Str("217/25".into())]), Value::Float(v) if (v - 8.68).abs() < 1e-12));
+        assert!(matches!(reduce(vec![Value::Int(217), Value::Int(25)]), Value::Float(v) if (v - 8.68).abs() < 1e-12));
+        assert!(matches!(reduce(vec![Value::Int(1), Value::Int(0)]), Value::Opaque(t) if t == "fractions.Fraction"));
+        assert!(matches!(reduce(vec![Value::Bool(true)]), Value::Opaque(t) if t == "fractions.Fraction"));
+    }
 
     #[test]
     fn decodes_long_literals() {

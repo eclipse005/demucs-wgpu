@@ -32,6 +32,8 @@ enum Endian {
 pub struct Checkpoint {
     tensors: BTreeMap<String, ArrayD<f32>>,
     source: PathBuf,
+    /// Top-level `kwargs` dict from a `.th` checkpoint, when present.
+    pub kwargs: Option<Value>,
 }
 
 impl Checkpoint {
@@ -66,7 +68,14 @@ impl Checkpoint {
         let pickle_bytes = read_entry(&mut archive, &format!("{root}/data.pkl"))?;
         let root_value = Unpickler::new(&pickle_bytes).run()?;
 
-        let state = extract_state_dict(root_value)?;
+        let state = extract_state_dict(root_value.clone())?;
+        let kwargs = match &root_value {
+            Value::Dict(entries) => entries
+                .iter()
+                .find(|(k, _)| k.as_str().ok() == Some("kwargs"))
+                .map(|(_, v)| v.clone()),
+            _ => None,
+        };
 
         // Materialise storage by storage so only one blob is resident at a time;
         // several tensors may be views onto the same storage.
@@ -119,6 +128,7 @@ impl Checkpoint {
         Ok(Self {
             tensors,
             source: path,
+            kwargs,
         })
     }
 
@@ -149,6 +159,7 @@ impl Checkpoint {
         Self {
             tensors,
             source: source.into(),
+            kwargs: None,
         }
     }
 

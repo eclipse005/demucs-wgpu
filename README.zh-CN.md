@@ -21,6 +21,7 @@ Meta [HTDemucs v4](https://huggingface.co/adefossez/HTDemucs)（`htdemucs`、`ht
 * ⚡ CPU 回退
 * 📦 离线本地推理
 * 🎵 HTDemucs v4（`htdemucs` / `htdemucs_ft`）
+* 🎬 影视三轨分离支持（CDX'23 检查点：`music` / `sfx` / `speech`，歌声保留在 `music`）
 * 🎤 面向 ASR 流水线的单轨人声模式
 * 📊 分块进度回调
 * 🧩 CLI + Rust 库
@@ -65,6 +66,8 @@ cargo test --workspace       # 单元 + 集成测试
 
 仅需要人声的 ASR 消费者可以完全跳过集合：人声通道与单独运行 `04573f0d` 分片逐比特一致（有测试锁定），因此只随包分发这一个分片并以 `ModelVariant::FourStem` 加载，输出相同而体积约为四分之一。加载完整集合时，`StemSelection::Some([...])` 只运行所请求音轨对应的网络。
 
+加载器也支持影视向 **CDX'23 Demucs4 HT** 检查点（`ZFTurbo/MVSEP-CDX23-Cinematic-Sound-Demixing` 的 `.th` release 资产，约 54 MB，2690 万参数）。它把音轨分为 `music`、`sfx`、`speech` 三轨：与音乐 `vocals` 不同，`music` 轨可以保留背景唱歌，而 `speech` 针对非歌唱的台词对白。配置直接读取 `.th` pickle 中的 `kwargs`（包括 `sources`、`Fraction` 形式的 `segment`、`bottom_channels = 0`、`dconv_mode = 1`），并相应跳过通道上/下采样和 decoder 的 DConv 分支。CLI 直接把 `.th` 路径传给 `--model <path>` 即可；Rust 代码使用 `ModelVariant::Cdx23` 与 `StemId::{Music, Sfx, Speech}`（`Demucs::load` 会在加载时拒绝该模型并不产出的 `StemSelection::Some` 音轨）。可选的 GPU 与 CPU 一致性测试通过环境变量 `DEMUCS_CDX23_MODEL=<cdx23.th路径>` 启用，未设置时自动跳过（`cargo test --release -p demucs-core --test cdx23_gpu_parity`）。
+
 ### 快速上手
 
 ```powershell
@@ -73,6 +76,9 @@ demucs separate song.wav -o out --device vulkan --shifts 0 --stem vocals
 
 # 完整的四轨微调集合
 demucs separate song.wav -o out --model htdemucs_ft --device auto
+
+# 影视三轨分离（传入 CDX'23 检查点路径）
+demucs separate clip.wav -o out_cdx23 --model /path/to/cdx23.th --device auto --shifts 0
 ```
 
 ```text

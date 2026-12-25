@@ -38,6 +38,10 @@ pub struct HtdemucsConfig {
     pub t_hidden_scale: f64,
     pub t_max_period: f64,
     pub t_weight_pos_embed: f64,
+    /// `dconv_mode` from the reference's `htdemucs` kwargs: 3 adds a DConv
+    /// branch to both encoder and decoder layers, 1 adds it only to encoders
+    /// (used by the CDX'23 cinematic 3-stem checkpoint).
+    pub dconv_mode: usize,
 }
 
 impl Default for HtdemucsConfig {
@@ -66,6 +70,7 @@ impl Default for HtdemucsConfig {
             t_hidden_scale: 4.0,
             t_max_period: 10000.0,
             t_weight_pos_embed: 1.0,
+            dconv_mode: 3,
         }
     }
 }
@@ -116,6 +121,8 @@ struct RawKwargs {
     t_max_period: Option<f64>,
     #[serde(default)]
     t_weight_pos_embed: Option<f64>,
+    #[serde(default)]
+    dconv_mode: Option<usize>,
 }
 
 /// `segment` is a `Fraction` in the checkpoint and a plain number in hand-written
@@ -142,6 +149,39 @@ impl FractionValue {
                 }
             }
         }
+    }
+}
+
+fn python_usize(v: &crate::ckpt::pickle::Value, key: &str) -> Result<usize> {
+    use crate::ckpt::pickle::Value;
+    match v {
+        Value::Int(i) if *i >= 0 => Ok(*i as usize),
+        Value::Float(f) if *f >= 0.0 => Ok(*f as usize),
+        other => Err(Error::Config(format!(
+            "kwargs.{key}: expected non-negative integer, got {other:?}"
+        ))),
+    }
+}
+
+fn python_f64(v: &crate::ckpt::pickle::Value, key: &str) -> Result<f64> {
+    use crate::ckpt::pickle::Value;
+    match v {
+        Value::Int(i) => Ok(*i as f64),
+        Value::Float(f) => Ok(*f),
+        other => Err(Error::Config(format!(
+            "kwargs.{key}: expected number, got {other:?}"
+        ))),
+    }
+}
+
+fn python_bool(v: &crate::ckpt::pickle::Value, key: &str) -> Result<bool> {
+    use crate::ckpt::pickle::Value;
+    match v {
+        Value::Bool(b) => Ok(*b),
+        Value::Int(i) => Ok(*i != 0),
+        other => Err(Error::Config(format!(
+            "kwargs.{key}: expected bool, got {other:?}"
+        ))),
     }
 }
 
@@ -211,6 +251,75 @@ impl HtdemucsConfig {
         if let Some(v) = raw.t_weight_pos_embed {
             config.t_weight_pos_embed = v;
         }
+        if let Some(v) = raw.dconv_mode {
+            config.dconv_mode = v;
+        }
+        Ok(config)
+    }
+
+    /// Reads the `kwargs` dictionary stored in a PyTorch `.th` checkpoint.
+    /// Only the forward-relevant fields are used; unknown training switches
+    /// are ignored.
+    pub fn from_python_kwargs(value: &crate::ckpt::pickle::Value) -> Result<Self> {
+        use crate::ckpt::pickle::Value;
+        let Value::Dict(entries) = value else {
+            return Err(Error::Config("checkpoint kwargs is not a dict".into()));
+        };
+        let mut config = Self::default();
+        for (k, v) in entries {
+            let Ok(key) = k.as_str() else { continue };
+            match key {
+                "sources" => {
+                    if let Value::List(items) | Value::Tuple(items) = v {
+                        let mut names = Vec::with_capacity(items.len());
+                        for item in items {
+                            names.push(item.as_str().map_err(|e| {
+                                Error::Config(format!("kwargs.sources: {e}"))
+                            })?.to_string());
+                        }
+                        if !names.is_empty() {
+                            config.sources = names;
+                        }
+                    }
+                }
+                "audio_channels" => config.audio_channels = python_usize(v, key)?,
+                "samplerate" => config.samplerate = python_usize(v, key)?,
+                "segment" => match v {
+                    Value::Float(f) => config.segment = *f,
+                    Value::Int(i) => config.segment = *i as f64,
+                    Value::Opaque(text) => {
+                        let body = text.trim().trim_start_matches("fractions.Fraction(")
+                            .trim_end_matches(')');
+                        if let Some((num, den)) = body.split_once('/') {
+                            if let (Ok(n), Ok(d)) = (num.trim().parse::<f64>(), den.trim().parse::<f64>()) {
+                                if d != 0.0 && (n / d).is_finite() {
+                                    config.segment = n / d;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                "channels" => config.channels = python_usize(v, key)?,
+                "growth" => config.growth = python_usize(v, key)?,
+                "nfft" => config.nfft = python_usize(v, key)?,
+                "depth" => config.depth = python_usize(v, key)?,
+                "stride" => config.stride = python_usize(v, key)?,
+                "kernel_size" => config.kernel_size = python_usize(v, key)?,
+                "context" => config.context = python_usize(v, key)?,
+                "freq_emb" => config.freq_emb = python_f64(v, key)?,
+                "emb_scale" => config.emb_scale = python_f64(v, key)?,
+                "cac" => config.cac = python_bool(v, key)?,
+                "bottom_channels" => config.bottom_channels = python_usize(v, key)?,
+                "t_layers" => config.t_layers = python_usize(v, key)?,
+                "t_heads" => config.t_heads = python_usize(v, key)?,
+                "t_hidden_scale" => config.t_hidden_scale = python_f64(v, key)?,
+                "t_max_period" => config.t_max_period = python_f64(v, key)?,
+                "t_weight_pos_embed" => config.t_weight_pos_embed = python_f64(v, key)?,
+                "dconv_mode" => config.dconv_mode = python_usize(v, key)?,
+                _ => {}
+            }
+        }
         Ok(config)
     }
 
@@ -221,6 +330,21 @@ impl HtdemucsConfig {
     /// `int(segment * samplerate)`: the length every chunk is padded to.
     pub fn training_length(&self) -> usize {
         (self.segment * self.samplerate as f64) as usize
+    }
+
+    /// Transformer width (`bottom_channels` when present, else the bottleneck width).
+    /// Channels entering the transformer: the last encoder layer's output,
+    /// `channels * growth^(depth-1)` (the bottleneck is not grown again).
+    pub fn pre_transformer_channels(&self) -> usize {
+        self.channels * self.growth.pow((self.depth - 1) as u32)
+    }
+
+    pub fn transformer_channels(&self) -> usize {
+        if self.bottom_channels > 0 {
+            self.bottom_channels
+        } else {
+            self.pre_transformer_channels()
+        }
     }
 
     /// Channels entering each encoder layer of the frequency branch, which is
@@ -254,8 +378,11 @@ impl HtdemucsConfig {
         if self.audio_channels != 2 {
             return unsupported("audio_channels != 2");
         }
-        if self.sources.len() != 4 {
-            return unsupported("a source count other than 4");
+        if self.sources.len() != 4 && self.sources.len() != 3 {
+            return unsupported("a source count other than 3 or 4");
+        }
+        if self.dconv_mode != 1 && self.dconv_mode != 3 {
+            return unsupported("dconv_mode other than 1 or 3");
         }
         // The freq branch must still have more than one bin at the last layer,
         // otherwise `HEncLayer(empty=...)` kicks in and the two branches merge
@@ -501,5 +628,39 @@ mod tests {
         assert_eq!(arch.transformer_hidden, 2048);
         assert_eq!(arch.freq_emb_rows, 512);
         assert_eq!(arch.output_channels, 16);
+    }
+
+    #[test]
+    fn cdx23_python_kwargs_build_a_valid_three_stem_config() {
+        use crate::ckpt::pickle::Value;
+        let entry = |k: &str, v: Value| (Value::Str(k.to_string()), v);
+        let dict = Value::Dict(vec![
+            entry("sources", Value::List(vec![
+                Value::Str("music".into()),
+                Value::Str("sfx".into()),
+                Value::Str("speech".into()),
+            ])),
+            entry("audio_channels", Value::Int(2)),
+            entry("samplerate", Value::Int(44100)),
+            entry("segment", Value::Float(8.68)),
+            entry("channels", Value::Int(48)),
+            entry("growth", Value::Int(2)),
+            entry("nfft", Value::Int(4096)),
+            entry("depth", Value::Int(4)),
+            entry("bottom_channels", Value::Int(0)),
+            entry("dconv_mode", Value::Int(1)),
+            entry("t_layers", Value::Int(5)),
+            entry("t_heads", Value::Int(8)),
+        ]);
+        let config = HtdemucsConfig::from_python_kwargs(&dict).unwrap();
+        assert_eq!(config.sources, vec!["music", "sfx", "speech"]);
+        assert!((config.segment - 8.68).abs() < 1e-12);
+        assert_eq!(config.dconv_mode, 1);
+        assert_eq!(config.pre_transformer_channels(), 384);
+        assert_eq!(config.transformer_channels(), 384);
+        config.validate().unwrap();
+        let arch = config.arch().unwrap();
+        assert_eq!(arch.transformer_channels, 384);
+        assert_eq!(arch.output_channels, 12);
     }
 }
