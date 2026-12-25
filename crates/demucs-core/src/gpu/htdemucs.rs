@@ -1603,7 +1603,7 @@ impl GpuHtdemucsRunner {
         kernels.transpose(gpu, arena, &mut recorder, freq_bottleneck, &spec_step1,
             batch, freq_bottleneck.shape[1], freq_bottleneck.shape[2], freq_bottleneck.shape[3])?;
         // Step 2: (f*c, t) -> (t, f*c) — swap the (f*c) and t axes.
-        // The (44, 4096) output re-labels to (352, 512) = (tokens, dim).
+        // The (t, f*c) output re-labels to (t * freqs, dim) = (tokens, dim).
         let f = freq_bottleneck.shape[2];
         let c_ch = freq_bottleneck.shape[1];
         let t_n = freq_bottleneck.shape[3];
@@ -1770,8 +1770,6 @@ impl GpuHtdemucsRunner {
         // Pos embeddings. The device's two-step transpose produces t-major
         // tokens matching the reference's layout.
         let (pos_spec, pos_time) = self.pos_embeddings(freq_dims[2], freq_dims[3], time_samples)?;
-
-
 
         // Stage 2: the cross-transformer.
         let (spec_out, time_out) = {
@@ -2094,14 +2092,12 @@ impl GpuHtdemucsRunner {
         let audio_channels = time_out.shape[1] / sources;
         {
             let arena = &mut *self.work.borrow_mut();
-
             self.kernels.batch_affine_in_place(
                 gpu, arena, &mut recorder, &freq_out, &std, &mean, freq_out.len() / batch,
             )?;
             self.kernels.batch_affine_in_place(
                 gpu, arena, &mut recorder, &time_out, &std_t, &mean_t, time_out.len() / batch,
             )?;
-
             let wave_spec = arena.tensor(
                 gpu,
                 &[batch, sources * audio_channels, length],

@@ -68,14 +68,7 @@ impl Checkpoint {
         let pickle_bytes = read_entry(&mut archive, &format!("{root}/data.pkl"))?;
         let root_value = Unpickler::new(&pickle_bytes).run()?;
 
-        let state = extract_state_dict(root_value.clone())?;
-        let kwargs = match &root_value {
-            Value::Dict(entries) => entries
-                .iter()
-                .find(|(k, _)| k.as_str().ok() == Some("kwargs"))
-                .map(|(_, v)| v.clone()),
-            _ => None,
-        };
+        let (state, kwargs) = extract_state_dict_and_kwargs(root_value)?;
 
         // Materialise storage by storage so only one blob is resident at a time;
         // several tensors may be views onto the same storage.
@@ -235,27 +228,34 @@ fn read_optional<R: Read + std::io::Seek>(
     }
 }
 
-/// Unwraps the usual checkpoint containers to reach the `name -> tensor` mapping.
-fn extract_state_dict(root: Value) -> Result<Vec<(String, Value)>> {
-    let Value::Dict(entries) = root else {
+/// Unwraps the usual checkpoint containers to reach the `name -> tensor` mapping
+/// and any top-level `kwargs` entry, moving values out without cloning the tree.
+fn extract_state_dict_and_kwargs(root: Value) -> Result<(Vec<(String, Value)>, Option<Value>)> {
+    let Value::Dict(mut entries) = root else {
         return Err(Error::Checkpoint(format!(
             "checkpoint top level is not a dict: {root:?}"
         )));
     };
 
+    let kwargs = entries
+        .iter()
+        .position(|(k, v)| k.as_str().ok() == Some("kwargs") && !matches!(v, Value::Tensor(_)))
+        .map(|pos| entries.swap_remove(pos).1);
+
     for key in ["model_state_dict", "state_dict", "state"] {
-        if let Some((_, inner)) = entries.iter().find(|(k, _)| k.as_str().ok() == Some(key)) {
-            if let Value::Dict(inner_entries) = inner {
-                // Guard against metadata that merely happens to share the name.
-                if looks_like_state_dict(inner_entries) {
-                    return named_entries(inner_entries);
-                }
-            }
+        if let Some(pos) = entries.iter().position(|(k, v)| {
+            k.as_str().ok() == Some(key)
+                && matches!(v, Value::Dict(inner) if looks_like_state_dict(inner))
+        }) {
+            let Value::Dict(inner_entries) = entries.swap_remove(pos).1 else {
+                unreachable!();
+            };
+            return Ok((into_named_entries(inner_entries)?, kwargs));
         }
     }
 
     if looks_like_state_dict(&entries) {
-        return named_entries(&entries);
+        return Ok((into_named_entries(entries)?, kwargs));
     }
 
     Err(Error::Checkpoint(
@@ -263,10 +263,10 @@ fn extract_state_dict(root: Value) -> Result<Vec<(String, Value)>> {
     ))
 }
 
-fn named_entries(entries: &[(Value, Value)]) -> Result<Vec<(String, Value)>> {
+fn into_named_entries(entries: Vec<(Value, Value)>) -> Result<Vec<(String, Value)>> {
     entries
-        .iter()
-        .map(|(k, v)| Ok((k.as_str()?.to_string(), v.clone())))
+        .into_iter()
+        .map(|(k, v)| Ok((k.as_str()?.to_string(), v)))
         .collect()
 }
 

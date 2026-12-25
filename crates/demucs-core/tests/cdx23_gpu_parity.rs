@@ -51,7 +51,11 @@ fn cdx23_gpu_matches_cpu_and_honours_stem_selection() {
         },
         Backend::Cpu,
     );
-    assert!(wrong_stem.is_err(), "Vocals must be rejected on a CDX'23 model");
+    match wrong_stem {
+        Err(demucs_core::Error::Config(_)) => {}
+        Err(e) => panic!("Vocals must be rejected with Error::Config on a CDX'23 model, got {e:?}"),
+        Ok(_) => panic!("Vocals must be rejected with Error::Config on a CDX'23 model, got Ok"),
+    }
 
     let all_opts = LoadOptions {
         variant: ModelVariant::Cdx23,
@@ -119,4 +123,5 @@ fn cdx23_gpu_matches_cpu_and_honours_stem_selection() {
     assert_eq!(subset.len(), 1);
     assert_eq!(subset[0].id, StemId::Speech);
     assert_eq!(subset[0].left, cpu_stems[2].left);
+    assert_eq!(subset[0].right, cpu_stems[2].right);
 }

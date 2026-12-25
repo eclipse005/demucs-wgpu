@@ -3547,11 +3547,13 @@ impl Kernels {
         Ok(())
     }
 
-    /// `(batch, rows, cols)` copied from one row pitch to another, with the
-    /// destination's extra rows per batch left alone.
+    /// `(batch, rows, cols)` copied from one row pitch to another, zero-filling
+    /// destination cells outside `row < rows && col < cols` so callers do not
+    /// need a separate `fill_zero` pass before copying into a wider scratch.
     ///
-    /// Used only to turn a conv-transpose's input into a GEMM operand; see
-    /// [`Kernels::conv_transpose2d_into`] for why that copy is unavoidable.
+    /// Used to pad the time encoder's input to a multiple of four and to turn a
+    /// conv-transpose's input into a GEMM operand; see
+    /// [`Kernels::conv_transpose2d_into`].
     #[allow(clippy::too_many_arguments)]
     pub fn copy_pitched_into(
         &self,
@@ -3988,10 +3990,21 @@ impl Kernels {
         bins: usize,
         length: usize,
     ) -> Result<()> {
+        const NFFT: usize = 4096;
         // The split is the default: it holds exactly the same butterflies and
-        // is 44 ms cheaper on the M4 (820 vs 864 ms per 7.8 s chunk). The
-        // single-workgroup form stays reachable for A/B and as an escape.
-        let split = std::env::var_os("DEMUCS_ISTFT_SINGLE").is_none();
+        // is 44 ms cheaper on the M4 (820 vs 864 ms per 7.8 s chunk). Cache the
+        // env override once per process, and fall back cleanly when `half_buf`
+        // would exceed the adapter's single-buffer limit.
+        static USE_SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let allow_split = *USE_SPLIT.get_or_init(|| std::env::var_os("DEMUCS_ISTFT_SINGLE").is_none());
+        let half_bytes = batch
+            .checked_mul(sources)
+            .and_then(|v| v.checked_mul(2))
+            .and_then(|v| v.checked_mul(frames))
+            .and_then(|v| v.checked_mul(2 * NFFT))
+            .and_then(|v| v.checked_mul(4))
+            .map(|v| v as u64);
+        let split = allow_split && half_bytes.is_some_and(|bytes| bytes <= gpu.info.max_buffer_bytes);
         self.ispec_cac_into_with(
             gpu, arena, recorder, spec, window, out, batch, sources, frames, bins, length, split,
         )
@@ -4165,17 +4178,11 @@ impl Kernels {
     /// or making every consumer's layout a function of the graph. One extra pass
     /// over an activation costs ~1% of the layer it feeds.
     ///
-    /// **The copy's margins are not zeroed, on purpose.** `copy_pitched_into`
-    /// writes only the `cols` real columns of each row, so the tap GEMM reads
-    /// uninitialised memory for two groups of elements: `B` rows past
-    /// `in_channels` (when that is not a multiple of `BK`) and `B` columns past
-    /// `positions_in` (when that is not a multiple of `BN`). Neither can affect a
-    /// stored output. The column margins only feed accumulators whose `n` index
-    /// is past `positions_in`, and the GEMM's epilogue guards those. The row
-    /// margins only ever multiply `A`'s own `k` padding, and `A` is a weight
-    /// matrix that was zero-padded when it was loaded — so every product
-    /// involving them is `0 * garbage = 0`. Zeroing the margins here would be a
-    /// second full pass over the scratch for no change in the result.
+    /// **Padding/margins are zero-filled in the same pass.** Since `e375c71`,
+    /// `copy_pitched_into` walks the whole destination and writes `0.0` outside
+    /// `row < rows && col < cols` (folding the time-encoder's separate
+    /// `fill_zero` pass into the copy). That also guarantees the tap GEMM sees
+    /// zeros rather than uninitialised memory in the `BK`/`BN` margin cells.
     #[allow(clippy::too_many_arguments)]
     pub fn conv_transpose2d_into(
         &self,

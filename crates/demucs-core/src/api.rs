@@ -60,7 +60,11 @@ pub enum StemId {
 }
 
 impl StemId {
-    /// The four music stems plus the three cinematic DnR stems.
+    /// The four music stems produced by `htdemucs` / `htdemucs_ft`.
+    pub const MUSIC: [StemId; 4] = [StemId::Drums, StemId::Bass, StemId::Other, StemId::Vocals];
+    /// The three cinematic DnR stems produced by CDX'23.
+    pub const CINEMATIC: [StemId; 3] = [StemId::Music, StemId::Sfx, StemId::Speech];
+    /// Every stem known to this crate (four music stems plus three cinematic stems).
     pub const ALL: [StemId; 7] = [
         StemId::Drums, StemId::Bass, StemId::Other, StemId::Vocals,
         StemId::Music, StemId::Sfx, StemId::Speech,
@@ -92,8 +96,7 @@ impl std::fmt::Display for StemId {
 /// Which model variant to load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelVariant {
-    /// A single-network checkpoint file (`htdemucs` with 4 music stems; CDX'23
-    /// checkpoints are loaded either with `FourStem` or `Cdx23`).
+    /// The single `htdemucs` network (4 music stems).
     FourStem,
     /// The CDX'23 cinematic 3-stem network (`music`, `sfx`, `speech`).
     Cdx23,
@@ -146,6 +149,42 @@ impl ModelVariant {
             "cdx23" => Some(ModelVariant::Cdx23),
             "htdemucs_ft" => Some(ModelVariant::FineTuned),
             _ => None,
+        }
+    }
+
+    /// The stem set this variant must produce.
+    pub fn expected_stems(&self) -> &'static [StemId] {
+        match self {
+            ModelVariant::FourStem | ModelVariant::FineTuned => &StemId::MUSIC,
+            ModelVariant::Cdx23 => &StemId::CINEMATIC,
+        }
+    }
+
+    /// Verifies that a checkpoint's `sources` match this variant's stem set.
+    pub fn validate_sources(&self, sources: &[String]) -> Result<()> {
+        let expected = self.expected_stems();
+        if matches_stem_set(sources, expected) {
+            return Ok(());
+        }
+        let expected_names: Vec<&str> = expected.iter().map(StemId::as_str).collect();
+        Err(Error::Config(format!(
+            "model variant `{}` expects sources {expected_names:?}, checkpoint declares {sources:?}",
+            self.info().id
+        )))
+    }
+
+    /// Infers the single-network variant from a checkpoint's `sources`.
+    pub fn infer_single_from_sources(sources: &[String]) -> Result<ModelVariant> {
+        if matches_stem_set(sources, &StemId::MUSIC) {
+            Ok(ModelVariant::FourStem)
+        } else if matches_stem_set(sources, &StemId::CINEMATIC) {
+            Ok(ModelVariant::Cdx23)
+        } else {
+            Err(Error::Config(format!(
+                "unsupported checkpoint sources {sources:?}: expected {:?} or {:?}",
+                StemId::MUSIC.map(|s| s.as_str()),
+                StemId::CINEMATIC.map(|s| s.as_str()),
+            )))
         }
     }
 }
@@ -408,6 +447,13 @@ enum Inner {
     Bag(Vec<(Engine, Vec<f32>)>),
 }
 
+fn matches_stem_set(sources: &[String], expected: &[StemId]) -> bool {
+    sources.len() == expected.len()
+        && expected
+            .iter()
+            .all(|stem| sources.iter().any(|name| name == stem.as_str()))
+}
+
 fn validate_selection(sources: &[String], selection: &StemSelection) -> Result<()> {
     if let StemSelection::Some(ids) = selection {
         for id in ids {
@@ -424,13 +470,14 @@ fn validate_selection(sources: &[String], selection: &StemSelection) -> Result<(
 impl Demucs {
     /// Loads a model from a checkpoint file (`.th` or `.safetensors`) for
     /// [`ModelVariant::FourStem`] / [`ModelVariant::Cdx23`], or from a HuggingFace
-    /// snapshot directory for [`ModelVariant::FineTuned`]. Requested stems in
-    /// [`StemSelection::Some`] are validated against the model's sources here.
+    /// snapshot directory for [`ModelVariant::FineTuned`]. Both the checkpoint's
+    /// sources and [`StemSelection::Some`] are validated against `opts.variant`.
     pub fn load(path: impl AsRef<Path>, opts: LoadOptions, backend: Backend) -> Result<Self> {
         let path = path.as_ref();
         match opts.variant {
             ModelVariant::FourStem | ModelVariant::Cdx23 => {
                 let host = load_host(path)?;
+                opts.variant.validate_sources(&host.config.sources)?;
                 validate_selection(&host.config.sources, &opts.stems)?;
                 let runner = make_runner(&host, &backend, path)?;
                 let tag = describe(&backend, runner.as_ref());
@@ -438,19 +485,56 @@ impl Demucs {
             }
             ModelVariant::FineTuned => {
                 let bag = load_bag(path, &backend)?;
-                if let Some((engine, _)) = bag.first() {
-                    validate_selection(&engine.host.config.sources, &opts.stems)?;
+                let Some((first, _)) = bag.first() else {
+                    return Err(Error::Config("fine-tuned bag contains no networks".into()));
+                };
+                for (engine, _) in &bag {
+                    opts.variant.validate_sources(&engine.host.config.sources)?;
+                    if engine.host.config.sources != first.host.config.sources {
+                        return Err(Error::Config(format!(
+                            "fine-tuned bag shard sources mismatch: {:?} vs {:?}",
+                            engine.host.config.sources, first.host.config.sources
+                        )));
+                    }
                 }
-                let tag = describe(&backend, bag.first().and_then(|(engine, _)| engine.runner.as_ref()));
+                validate_selection(&first.host.config.sources, &opts.stems)?;
+                let tag = describe(&backend, first.runner.as_ref());
                 Ok(Self { inner: Inner::Bag(bag), backend_tag: tag, variant: opts.variant, selection: opts.stems })
             }
         }
     }
 
+    /// Loads a single-network checkpoint file (`.th` or `.safetensors`) and
+    /// infers its [`ModelVariant`] from the checkpoint's `sources` metadata.
+    pub fn load_checkpoint(
+        path: impl AsRef<Path>,
+        stems: StemSelection,
+        backend: Backend,
+    ) -> Result<Self> {
+        let path = path.as_ref();
+        let host = load_host(path)?;
+        let variant = ModelVariant::infer_single_from_sources(&host.config.sources)?;
+        validate_selection(&host.config.sources, &stems)?;
+        let runner = make_runner(&host, &backend, path)?;
+        let tag = describe(&backend, runner.as_ref());
+        Ok(Self {
+            inner: Inner::Single(Engine { host, runner }),
+            backend_tag: tag,
+            variant,
+            selection: stems,
+        })
+    }
+
     /// Loads a single-network model straight from checkpoint bytes.
     pub fn from_bytes(bytes: &[u8], opts: LoadOptions, backend: Backend) -> Result<Self> {
+        if opts.variant == ModelVariant::FineTuned {
+            return Err(Error::Config(
+                "ModelVariant::FineTuned requires a snapshot directory, not single-checkpoint bytes".into(),
+            ));
+        }
         let loaded = crate::demucs::weights::load_weights_from_bytes(bytes, false)?;
         let host = host_from(loaded)?;
+        opts.variant.validate_sources(&host.config.sources)?;
         validate_selection(&host.config.sources, &opts.stems)?;
         let runner = make_runner(&host, &backend, Path::new("<bytes>"))?;
         let tag = describe(&backend, runner.as_ref());
@@ -1189,9 +1273,22 @@ mod tests {
         assert_eq!(ModelVariant::from_name("cdx23"), Some(ModelVariant::Cdx23));
         assert_eq!(ModelVariant::Cdx23.info().sources, 3);
         assert_eq!(ModelVariant::Cdx23.info().bag, 1);
-        let sources = vec!["music".to_string(), "sfx".to_string(), "speech".to_string()];
-        assert!(validate_selection(&sources, &StemSelection::All).is_ok());
-        assert!(validate_selection(&sources, &StemSelection::Some(vec![StemId::Speech])).is_ok());
-        assert!(validate_selection(&sources, &StemSelection::Some(vec![StemId::Vocals])).is_err());
+        let cdx = vec!["music".to_string(), "sfx".to_string(), "speech".to_string()];
+        let music = vec!["drums".to_string(), "bass".to_string(), "other".to_string(), "vocals".to_string()];
+        assert_eq!(ModelVariant::infer_single_from_sources(&cdx).unwrap(), ModelVariant::Cdx23);
+        assert_eq!(ModelVariant::infer_single_from_sources(&music).unwrap(), ModelVariant::FourStem);
+        assert!(ModelVariant::Cdx23.validate_sources(&cdx).is_ok());
+        assert!(ModelVariant::Cdx23.validate_sources(&music).is_err());
+        assert!(ModelVariant::FourStem.validate_sources(&cdx).is_err());
+        assert!(ModelVariant::infer_single_from_sources(&["a".into(), "b".into(), "c".into()]).is_err());
+        assert!(validate_selection(&cdx, &StemSelection::All).is_ok());
+        assert!(validate_selection(&cdx, &StemSelection::Some(vec![StemId::Speech])).is_ok());
+        assert!(validate_selection(&cdx, &StemSelection::Some(vec![StemId::Vocals])).is_err());
+        let err = Demucs::from_bytes(
+            &[],
+            LoadOptions { variant: ModelVariant::FineTuned, stems: StemSelection::All },
+            Backend::Cpu,
+        );
+        assert!(matches!(err, Err(Error::Config(_))));
     }
 }

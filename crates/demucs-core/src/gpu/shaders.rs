@@ -3288,24 +3288,6 @@ fn fill_zero(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id
     )
 }
 
-/// Copies a `(batch, rows, cols)` block from one row pitch to another.
-///
-/// This exists because a GEMM operand cannot be a tight activation: the kernel
-/// stages whole tiles, so `A`'s row count and `B`'s column count have to be
-/// multiples of the tile and every read inside a tile has to land in a buffer.
-/// The cheap way to satisfy that is to have the producer write the padded layout
-/// in the first place — which is what the roformer does, since every one of its
-/// operands is produced by another kernel. A `ConvTranspose2d`'s input is not:
-/// it is either the uploaded activation or the output of a convolution whose
-/// layout the *next* layer wants tight, so it needs a copy either way. One pass
-/// over a few tens of megabytes at device bandwidth costs microseconds; asking
-/// every producer to emit both layouts would cost every consumer a branch.
-///
-/// `gd` is `(batch, rows, cols, src_pitch)`, `ge` is `(dst_rows, dst_pitch, _, _)`.
-/// Only `cols` elements of each row are written: the destination's margins stay
-/// whatever the caller left there, and the caller is expected to have cleared
-/// them (see [`Kernels::copy_pitched_into`](crate::gpu::kernels::Kernels::copy_pitched_into)
-/// for why a conv-transpose does not have to).
 /// `(batch, src_rows, cols) -> (batch, dst_rows, cols)`, keeping
 /// `row_offset .. row_offset + dst_rows` of each batch's rows. The frequency
 /// branch's transposed-conv crop: the kept rows sit `row_offset` in, and the
@@ -3336,6 +3318,22 @@ fn crop_rows(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id
     )
 }
 
+/// Copies a `(batch, rows, cols)` block from one row pitch to another and
+/// zero-fills every destination cell outside `row < rows && col < cols` (since
+/// `e375c71`, folding the callers' separate `fill_zero` pass into this copy).
+///
+/// This exists because a GEMM operand cannot be a tight activation: the kernel
+/// stages whole tiles, so `A`'s row count and `B`'s column count have to be
+/// multiples of the tile and every read inside a tile has to land in a buffer.
+/// The cheap way to satisfy that is to have the producer write the padded layout
+/// in the first place — which is what the roformer does, since every one of its
+/// operands is produced by another kernel. A `ConvTranspose2d`'s input is not:
+/// it is either the uploaded activation or the output of a convolution whose
+/// layout the *next* layer wants tight, so it needs a copy either way. One pass
+/// over a few tens of megabytes at device bandwidth costs microseconds; asking
+/// every producer to emit both layouts would cost every consumer a branch.
+///
+/// `gd` is `(batch, rows, cols, src_pitch)`, `ge` is `(dst_rows, dst_pitch, _, _)`.
 pub fn copy_pitched() -> String {
     format!(
         r#"
@@ -4393,7 +4391,6 @@ fn istft_irfft4096_half(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_in
         }
         sm[bitrev11(t)] = z;
     }
-    workgroupBarrier();
 
     for (var stage = 0u; stage < BITS; stage++) {
         let m = 1u << (stage + 1u);

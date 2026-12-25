@@ -448,22 +448,25 @@ impl<'a> Unpickler<'a> {
                     .ok_or_else(|| Error::Pickle("_rebuild_parameter without args".into()))
             }
             ("fractions", "Fraction") => {
-                // `fractions.Fraction("217/25")` or `Fraction(217, 25)` in HTDemucs
-                // `.th` kwargs is a segment length; reduce it to the f64 it represents.
-                // Unknown reduction shapes stay opaque so metadata parsing never aborts
-                // a checkpoint load (the config falls back to its default segment).
+                // `fractions.Fraction("217/25")`, `Fraction(8)`, or `Fraction(217, 25)`
+                // in HTDemucs `.th` kwargs is a segment length; reduce it to the f64 it
+                // represents. Unknown reduction shapes stay opaque here so unrelated
+                // metadata never aborts a load; `config.rs` rejects an opaque `segment`.
                 let parse_ratio = |n: f64, d: f64| (d != 0.0).then_some(n / d).filter(|v| v.is_finite());
                 let value = match &items[..] {
                     [Value::Str(text)] => {
                         if let Some((num, den)) = text.split_once('/') {
-                            num.trim().parse::<f64>().ok().zip(den.trim().parse::<f64>().ok())
+                            num.trim()
+                                .parse::<f64>()
+                                .ok()
+                                .zip(den.trim().parse::<f64>().ok())
                                 .and_then(|(n, d)| parse_ratio(n, d))
                         } else {
                             text.trim().parse::<f64>().ok().filter(|v| v.is_finite())
                         }
                     }
+                    [Value::Int(n)] => Some(*n as f64).filter(|v| v.is_finite()),
                     [Value::Int(n), Value::Int(d)] => parse_ratio(*n as f64, *d as f64),
-                    [Value::Float(n), Value::Float(d)] => parse_ratio(*n, *d),
                     _ => None,
                 };
                 Ok(match value {
@@ -663,8 +666,11 @@ mod tests {
         let func = || Value::Global("fractions".into(), "Fraction".into());
         let reduce = |args| u.reduce(func(), Value::Tuple(args)).unwrap();
         assert!(matches!(reduce(vec![Value::Str("217/25".into())]), Value::Float(v) if (v - 8.68).abs() < 1e-12));
+        assert!(matches!(reduce(vec![Value::Str("8".into())]), Value::Float(v) if (v - 8.0).abs() < 1e-12));
+        assert!(matches!(reduce(vec![Value::Int(8)]), Value::Float(v) if (v - 8.0).abs() < 1e-12));
         assert!(matches!(reduce(vec![Value::Int(217), Value::Int(25)]), Value::Float(v) if (v - 8.68).abs() < 1e-12));
         assert!(matches!(reduce(vec![Value::Int(1), Value::Int(0)]), Value::Opaque(t) if t == "fractions.Fraction"));
+        assert!(matches!(reduce(vec![Value::Float(1.0), Value::Float(2.0)]), Value::Opaque(t) if t == "fractions.Fraction"));
         assert!(matches!(reduce(vec![Value::Bool(true)]), Value::Opaque(t) if t == "fractions.Fraction"));
     }
 

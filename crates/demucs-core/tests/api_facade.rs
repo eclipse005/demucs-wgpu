@@ -121,10 +121,12 @@ fn separate_matches_the_pipeline_path_bitwise() {
     pipeline::denormalize(&mut sources, norm);
 
     for stem in &stems {
-        let index = StemId::ALL
+        let index = model
+            .config
+            .sources
             .iter()
-            .position(|id| *id == stem.id)
-            .expect("known stem");
+            .position(|name| name == stem.id.as_str())
+            .expect("source present in config");
         for (channel, facade_lane) in
             [(0usize, &stem.left), (1usize, &stem.right)].into_iter()
         {

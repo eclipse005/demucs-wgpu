@@ -488,7 +488,6 @@ impl HtdemucsWeights {
         let depth = config.depth;
         let dconv_comp = 8;
         let dconv_depth = 2;
-        let decoder_dconv = config.dconv_mode == 3;
 
         let mut encoder = Vec::with_capacity(depth);
         let mut tencoder = Vec::with_capacity(depth);
@@ -522,7 +521,7 @@ impl HtdemucsWeights {
                 spec.chin,
                 dconv_comp,
                 dconv_depth,
-                decoder_dconv,
+                spec.dconv,
             )?);
         }
         for spec in &arch.tdecoder {
@@ -532,7 +531,7 @@ impl HtdemucsWeights {
                 spec.chin,
                 dconv_comp,
                 dconv_depth,
-                decoder_dconv,
+                spec.dconv,
             )?);
         }
 

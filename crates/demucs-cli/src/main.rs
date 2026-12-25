@@ -192,24 +192,30 @@ fn load_model(name: &str) -> Result<(Htdemucs, f64)> {
     Ok((model, started.elapsed().as_secs_f64()))
 }
 
+enum ModelTarget {
+    Explicit(ModelVariant, PathBuf),
+    AutoCheckpoint(PathBuf),
+}
+
 /// Map `--model` to the variant and path the facade should load. A directory
-/// holding `htdemucs_ft.yaml` is the fine-tuned bag; a bare name resolves to the
-/// on-disk defaults; anything else is treated as a single checkpoint file.
-fn model_spec(name: &str) -> Result<(ModelVariant, PathBuf)> {
+/// holding `htdemucs_ft.yaml` is the fine-tuned bag; a bare bundled name maps
+/// to its known variant; any checkpoint file path lets the loader infer its
+/// variant from the checkpoint's `sources` metadata.
+fn model_spec(name: &str) -> Result<ModelTarget> {
     let path = Path::new(name);
     if path.is_dir() {
         if path.join("htdemucs_ft.yaml").exists() {
-            return Ok((ModelVariant::FineTuned, path.to_path_buf()));
+            return Ok(ModelTarget::Explicit(ModelVariant::FineTuned, path.to_path_buf()));
         }
         bail!("{} is a directory but has no htdemucs_ft.yaml", path.display());
     }
     if path.exists() {
-        return Ok((ModelVariant::FourStem, path.to_path_buf()));
+        return Ok(ModelTarget::AutoCheckpoint(path.to_path_buf()));
     }
     match name {
-        "htdemucs" => Ok((ModelVariant::FourStem, paths::htdemucs_checkpoint())),
-        "htdemucs_ft" => Ok((ModelVariant::FineTuned, paths::htdemucs_ft_dir())),
-        other => Ok((ModelVariant::FourStem, Path::new(other).to_path_buf())),
+        "htdemucs" => Ok(ModelTarget::Explicit(ModelVariant::FourStem, paths::htdemucs_checkpoint())),
+        "htdemucs_ft" => Ok(ModelTarget::Explicit(ModelVariant::FineTuned, paths::htdemucs_ft_dir())),
+        other => Ok(ModelTarget::AutoCheckpoint(Path::new(other).to_path_buf())),
     }
 }
 
@@ -312,13 +318,14 @@ fn read_mix(path: &Path, wanted_channels: usize) -> Result<Array3<f32>> {
 
 fn separate(args: SeparateArgs) -> Result<()> {
     let device = parse_device(&args.device)?;
-    let (variant, path) = model_spec(&args.model)?;
+    let target = model_spec(&args.model)?;
 
     // Fail fast on an unknown stem, like the reference does before it separates.
     let requested = args.stem.as_ref().or(args.two_stems.as_ref());
     let selected_id = match requested {
         Some(stem) => Some(StemId::parse(stem).ok_or_else(|| {
-            anyhow::anyhow!("--stem/--two-stems must be one of {:?}, got {stem:?}", StemId::ALL)
+            let known: Vec<&str> = StemId::ALL.iter().map(StemId::as_str).collect();
+            anyhow::anyhow!("--stem/--two-stems must be one of {known:?}, got {stem:?}")
         })?),
         None => None,
     };
@@ -336,8 +343,16 @@ fn separate(args: SeparateArgs) -> Result<()> {
     };
 
     let load_started = Instant::now();
-    let sep = Demucs::load(&path, LoadOptions { variant, stems: selection }, to_backend(&device))
-        .with_context(|| format!("loading {}", path.display()))?;
+    let sep = match target {
+        ModelTarget::Explicit(variant, path) => {
+            Demucs::load(&path, LoadOptions { variant, stems: selection }, to_backend(&device))
+                .with_context(|| format!("loading {}", path.display()))?
+        }
+        ModelTarget::AutoCheckpoint(path) => {
+            Demucs::load_checkpoint(&path, selection, to_backend(&device))
+                .with_context(|| format!("loading {}", path.display()))?
+        }
+    };
     let load_seconds = load_started.elapsed().as_secs_f64();
     let sample_rate = sep.sample_rate() as u32;
 

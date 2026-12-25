@@ -317,7 +317,7 @@ impl Htdemucs {
 
         let (_, _, freqs, frames) = x.dim();
         let pre_transformer = self.arch.pre_transformer_channels;
-        if self.config.bottom_channels > 0 {
+        if let Some(up) = &self.weights.channel_upsampler {
             let flat = x
                 .view()
                 .permuted_axes([0, 2, 3, 1])
@@ -327,18 +327,29 @@ impl Htdemucs {
                 .expect("reshape")
                 .to_owned();
             let _scope = profile::scope("channel_upsampler");
-            if let Some(up) = &self.weights.channel_upsampler {
-                let up = linear_3d(up, &flat);
-                // The flat axis is `f * frames + t`, so split it back in that order.
-                x = up
-                    .into_shape_with_order((batch, freqs, frames, self.config.bottom_channels))
+            let up_out = linear_3d(up, &flat);
+            let out_channels = up.out_features();
+            // The flat axis is `f * frames + t`, so split it back in that order.
+            x = up_out
+                .into_shape_with_order((batch, freqs, frames, out_channels))
+                .expect("reshape")
+                .permuted_axes([0, 3, 1, 2])
+                .as_standard_layout()
+                .to_owned();
+            if trace.wants("channel_upsampler") {
+                let flat = x
+                    .view()
+                    .into_shape_with_order((batch, out_channels, freqs * frames))
                     .expect("reshape")
-                    .permuted_axes([0, 3, 1, 2])
-                    .as_standard_layout()
                     .to_owned();
+                trace.record("channel_upsampler", flat.view().into_dyn());
             }
-            if let Some(up_t) = &self.weights.channel_upsampler_t {
-                xt = channel_mix(up_t, &xt)?;
+        }
+        if let Some(up_t) = &self.weights.channel_upsampler_t {
+            let _scope = profile::scope("channel_upsampler_t");
+            xt = channel_mix(up_t, &xt)?;
+            if trace.wants("channel_upsampler_t") {
+                trace.record("channel_upsampler_t", xt.view().into_dyn());
             }
         }
         if trace.wants("freq_emb") {
@@ -352,17 +363,6 @@ impl Htdemucs {
                 }
             }
             trace.record("freq_emb", table.view().into_dyn());
-        }
-        if trace.wants("channel_upsampler") {
-            let flat = x
-                .view()
-                .into_shape_with_order((batch, self.config.bottom_channels, freqs * frames))
-                .expect("reshape")
-                .to_owned();
-            trace.record("channel_upsampler", flat.view().into_dyn());
-        }
-        if trace.wants("channel_upsampler_t") {
-            trace.record("channel_upsampler_t", xt.view().into_dyn());
         }
         if trace.wants("crosstransformer#0") {
             trace.record("crosstransformer#0", x.view().into_dyn());
@@ -378,39 +378,39 @@ impl Htdemucs {
 
         let mut x = x;
         let mut xt = xt;
-        if self.config.bottom_channels > 0 {
+        if let Some(down) = &self.weights.channel_downsampler {
+            let in_channels = down.in_features();
             let flat = x
                 .view()
                 .permuted_axes([0, 2, 3, 1])
                 .as_standard_layout()
                 .to_owned()
-                .into_shape_with_order((batch, freqs * frames, self.config.bottom_channels))
+                .into_shape_with_order((batch, freqs * frames, in_channels))
                 .expect("reshape")
                 .to_owned();
             let _scope = profile::scope("channel_downsampler");
-            if let Some(down) = &self.weights.channel_downsampler {
-                let down = linear_3d(down, &flat);
-                x = down
-                    .into_shape_with_order((batch, freqs, frames, pre_transformer))
-                    .expect("reshape")
-                    .permuted_axes([0, 3, 1, 2])
-                    .as_standard_layout()
-                    .to_owned();
-            }
-            if let Some(down_t) = &self.weights.channel_downsampler_t {
-                xt = channel_mix(down_t, &xt)?;
-            }
-        }
-        if trace.wants("channel_downsampler") {
-            let flat = x
-                .view()
-                .into_shape_with_order((batch, pre_transformer, freqs * frames))
+            let down_out = linear_3d(down, &flat);
+            x = down_out
+                .into_shape_with_order((batch, freqs, frames, pre_transformer))
                 .expect("reshape")
+                .permuted_axes([0, 3, 1, 2])
+                .as_standard_layout()
                 .to_owned();
-            trace.record("channel_downsampler", flat.view().into_dyn());
+            if trace.wants("channel_downsampler") {
+                let flat = x
+                    .view()
+                    .into_shape_with_order((batch, pre_transformer, freqs * frames))
+                    .expect("reshape")
+                    .to_owned();
+                trace.record("channel_downsampler", flat.view().into_dyn());
+            }
         }
-        if trace.wants("channel_downsampler_t") {
-            trace.record("channel_downsampler_t", xt.view().into_dyn());
+        if let Some(down_t) = &self.weights.channel_downsampler_t {
+            let _scope = profile::scope("channel_downsampler_t");
+            xt = channel_mix(down_t, &xt)?;
+            if trace.wants("channel_downsampler_t") {
+                trace.record("channel_downsampler_t", xt.view().into_dyn());
+            }
         }
 
         for index in 0..depth {

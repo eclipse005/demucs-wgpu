@@ -155,8 +155,9 @@ impl FractionValue {
 fn python_usize(v: &crate::ckpt::pickle::Value, key: &str) -> Result<usize> {
     use crate::ckpt::pickle::Value;
     match v {
-        Value::Int(i) if *i >= 0 => Ok(*i as usize),
-        Value::Float(f) if *f >= 0.0 => Ok(*f as usize),
+        Value::Int(i) if *i >= 0 => usize::try_from(*i).map_err(|_| {
+            Error::Config(format!("kwargs.{key}: integer {i} overflows usize"))
+        }),
         other => Err(Error::Config(format!(
             "kwargs.{key}: expected non-negative integer, got {other:?}"
         ))),
@@ -167,9 +168,9 @@ fn python_f64(v: &crate::ckpt::pickle::Value, key: &str) -> Result<f64> {
     use crate::ckpt::pickle::Value;
     match v {
         Value::Int(i) => Ok(*i as f64),
-        Value::Float(f) => Ok(*f),
+        Value::Float(f) if f.is_finite() => Ok(*f),
         other => Err(Error::Config(format!(
-            "kwargs.{key}: expected number, got {other:?}"
+            "kwargs.{key}: expected finite number, got {other:?}"
         ))),
     }
 }
@@ -178,7 +179,6 @@ fn python_bool(v: &crate::ckpt::pickle::Value, key: &str) -> Result<bool> {
     use crate::ckpt::pickle::Value;
     match v {
         Value::Bool(b) => Ok(*b),
-        Value::Int(i) => Ok(*i != 0),
         other => Err(Error::Config(format!(
             "kwargs.{key}: expected bool, got {other:?}"
         ))),
@@ -270,35 +270,39 @@ impl HtdemucsConfig {
             let Ok(key) = k.as_str() else { continue };
             match key {
                 "sources" => {
-                    if let Value::List(items) | Value::Tuple(items) = v {
-                        let mut names = Vec::with_capacity(items.len());
-                        for item in items {
-                            names.push(item.as_str().map_err(|e| {
-                                Error::Config(format!("kwargs.sources: {e}"))
-                            })?.to_string());
-                        }
-                        if !names.is_empty() {
-                            config.sources = names;
-                        }
+                    let (Value::List(items) | Value::Tuple(items)) = v else {
+                        return Err(Error::Config(format!(
+                            "kwargs.sources: expected list or tuple, got {v:?}"
+                        )));
+                    };
+                    if items.is_empty() {
+                        return Err(Error::Config("kwargs.sources: must not be empty".into()));
                     }
+                    let mut names = Vec::with_capacity(items.len());
+                    for item in items {
+                        let name = item
+                            .as_str()
+                            .map_err(|e| Error::Config(format!("kwargs.sources: {e}")))?;
+                        if name.is_empty() {
+                            return Err(Error::Config(
+                                "kwargs.sources: source name must not be empty".into(),
+                            ));
+                        }
+                        names.push(name.to_string());
+                    }
+                    config.sources = names;
                 }
                 "audio_channels" => config.audio_channels = python_usize(v, key)?,
                 "samplerate" => config.samplerate = python_usize(v, key)?,
                 "segment" => match v {
-                    Value::Float(f) => config.segment = *f,
-                    Value::Int(i) => config.segment = *i as f64,
-                    Value::Opaque(text) => {
-                        let body = text.trim().trim_start_matches("fractions.Fraction(")
-                            .trim_end_matches(')');
-                        if let Some((num, den)) = body.split_once('/') {
-                            if let (Ok(n), Ok(d)) = (num.trim().parse::<f64>(), den.trim().parse::<f64>()) {
-                                if d != 0.0 && (n / d).is_finite() {
-                                    config.segment = n / d;
-                                }
-                            }
-                        }
+                    Value::None => {}
+                    Value::Float(f) if f.is_finite() && *f > 0.0 => config.segment = *f,
+                    Value::Int(i) if *i > 0 => config.segment = *i as f64,
+                    other => {
+                        return Err(Error::Config(format!(
+                            "kwargs.segment: expected positive finite number or Fraction, got {other:?}"
+                        )));
                     }
-                    _ => {}
                 },
                 "channels" => config.channels = python_usize(v, key)?,
                 "growth" => config.growth = python_usize(v, key)?,
@@ -332,13 +336,15 @@ impl HtdemucsConfig {
         (self.segment * self.samplerate as f64) as usize
     }
 
-    /// Transformer width (`bottom_channels` when present, else the bottleneck width).
     /// Channels entering the transformer: the last encoder layer's output,
     /// `channels * growth^(depth-1)` (the bottleneck is not grown again).
+    ///
+    /// Call [`Self::validate`] first; `depth` must be at least 1.
     pub fn pre_transformer_channels(&self) -> usize {
         self.channels * self.growth.pow((self.depth - 1) as u32)
     }
 
+    /// Transformer width (`bottom_channels` when positive, else the bottleneck width).
     pub fn transformer_channels(&self) -> usize {
         if self.bottom_channels > 0 {
             self.bottom_channels
@@ -366,6 +372,42 @@ impl HtdemucsConfig {
                 "htdemucs config: {what} is not supported by this port"
             )))
         };
+        if self.samplerate == 0 {
+            return Err(Error::Config("htdemucs config: samplerate must be > 0".into()));
+        }
+        if !self.segment.is_finite() || self.segment <= 0.0 {
+            return Err(Error::Config(format!(
+                "htdemucs config: segment must be finite and > 0, got {}",
+                self.segment
+            )));
+        }
+        if self.depth == 0 {
+            return Err(Error::Config("htdemucs config: depth must be > 0".into()));
+        }
+        if self.channels == 0 || self.growth == 0 {
+            return Err(Error::Config(
+                "htdemucs config: channels and growth must be > 0".into(),
+            ));
+        }
+        let exp = u32::try_from(self.depth - 1).map_err(|_| {
+            Error::Config(format!("htdemucs config: depth {} overflows exponent", self.depth))
+        })?;
+        let pre_channels = self
+            .growth
+            .checked_pow(exp)
+            .and_then(|g| self.channels.checked_mul(g))
+            .ok_or_else(|| Error::Config("htdemucs config: bottleneck channels overflow".into()))?;
+        let xf_channels = if self.bottom_channels > 0 {
+            self.bottom_channels
+        } else {
+            pre_channels
+        };
+        if self.t_heads == 0 || xf_channels % self.t_heads != 0 {
+            return Err(Error::Config(format!(
+                "htdemucs config: transformer_channels ({xf_channels}) must be divisible by t_heads ({})",
+                self.t_heads
+            )));
+        }
         if !self.cac {
             return unsupported("cac = false (magnitude masking)");
         }
@@ -377,6 +419,18 @@ impl HtdemucsConfig {
         }
         if self.audio_channels != 2 {
             return unsupported("audio_channels != 2");
+        }
+        if self.sources.iter().any(|s| s.is_empty()) {
+            return Err(Error::Config(
+                "htdemucs config: source names must not be empty".into(),
+            ));
+        }
+        for (i, name) in self.sources.iter().enumerate() {
+            if self.sources[i + 1..].iter().any(|other| other == name) {
+                return Err(Error::Config(format!(
+                    "htdemucs config: duplicate source name `{name}`"
+                )));
+            }
         }
         if self.sources.len() != 4 && self.sources.len() != 3 {
             return unsupported("a source count other than 3 or 4");
@@ -437,9 +491,9 @@ pub struct HtdemucsArch {
     /// Channels at the bottleneck (frequency / waveform branch).
     pub bottleneck_channels: usize,
     pub bottleneck_channels_t: usize,
-    /// Transformer width (384 before `bottom_channels`, 512 with it).
+    /// Transformer width (`bottom_channels` when positive, else `pre_transformer_channels`).
     pub transformer_channels: usize,
-    /// Input width of the channel up/down samplers (384).
+    /// Input width of the channel up/down samplers (the bottleneck channel count).
     pub pre_transformer_channels: usize,
     pub transformer_hidden: usize,
     /// Channels of the final decoder output: `sources * audio_channels * 2`.
@@ -514,7 +568,7 @@ impl HtdemucsArch {
                 pad,
                 rewrite: true,
                 rewrite_context: config.context,
-                dconv: true,
+                dconv: config.dconv_mode == 3,
             });
             tdecoder_specs.push(LayerSpec {
                 index,
@@ -527,7 +581,7 @@ impl HtdemucsArch {
                 pad,
                 rewrite: true,
                 rewrite_context: config.context,
-                dconv: true,
+                dconv: config.dconv_mode == 3,
             });
 
             if index == 0 {
@@ -662,5 +716,36 @@ mod tests {
         let arch = config.arch().unwrap();
         assert_eq!(arch.transformer_channels, 384);
         assert_eq!(arch.output_channels, 12);
+        assert!(arch.encoder.iter().all(|l| l.dconv));
+        assert!(arch.tencoder.iter().all(|l| l.dconv));
+        assert!(arch.decoder.iter().all(|l| !l.dconv));
+        assert!(arch.tdecoder.iter().all(|l| !l.dconv));
+        assert!(HtdemucsConfig::default().arch().unwrap().decoder.iter().all(|l| l.dconv));
+    }
+
+    #[test]
+    fn python_kwargs_and_validate_reject_invalid_values() {
+        use crate::ckpt::pickle::Value;
+        let dict = |k: &str, v: Value| Value::Dict(vec![(Value::Str(k.into()), v)]);
+        assert!(HtdemucsConfig::from_python_kwargs(&dict("channels", Value::Float(48.9))).is_err());
+        assert!(HtdemucsConfig::from_python_kwargs(&dict("freq_emb", Value::Float(f64::NAN))).is_err());
+        assert!(HtdemucsConfig::from_python_kwargs(&dict("cac", Value::Int(2))).is_err());
+        assert!(HtdemucsConfig::from_python_kwargs(&dict("sources", Value::List(vec![]))).is_err());
+        assert!(HtdemucsConfig::from_python_kwargs(&dict("sources", Value::Str("vocals".into()))).is_err());
+        assert!(HtdemucsConfig::from_python_kwargs(&dict("segment", Value::Opaque("fractions.Fraction".into()))).is_err());
+        assert!(HtdemucsConfig::from_python_kwargs(&dict("segment", Value::Float(0.0))).is_err());
+        assert!(HtdemucsConfig::from_python_kwargs(&dict("segment", Value::None)).is_ok());
+
+        let mut cfg = HtdemucsConfig::default();
+        cfg.depth = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = HtdemucsConfig::default();
+        cfg.t_heads = 3; // 512 is not divisible by 3
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = HtdemucsConfig::default();
+        cfg.sources = vec!["music".into(), "music".into(), "speech".into()];
+        assert!(cfg.validate().is_err());
     }
 }
